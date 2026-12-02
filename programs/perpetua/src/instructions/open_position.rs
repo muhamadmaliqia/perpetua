@@ -104,6 +104,8 @@ pub fn handle_open_position(
     position.bump = ctx.bumps.position;
 
     let market = &mut ctx.accounts.market;
+    // Agregat kolam bandar (jaminan, units, funding basis) biar nilai kolam kehitung tanpa muter posisi.
+    market.add_position(&ctx.accounts.position)?;
     if is_long {
         market.total_long = market
             .total_long

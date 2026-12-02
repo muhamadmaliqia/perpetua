@@ -50,4 +50,20 @@ pub enum PerpetuaError {
     CreatorPriceRetired,
     #[msg("Perp markets have no expiry (expiry_ts must be 0)")]
     PerpHasNoExpiry,
+    #[msg("Initial liquidity is below the minimum (0.01 SOL)")]
+    LiquidityTooSmall,
+    #[msg("Amount must be greater than zero")]
+    ZeroAmount,
+    #[msg("Pool value is zero or negative, liquidity actions are paused")]
+    PoolInsolvent,
+    #[msg("Amount is too small to be worth one pool share")]
+    ZeroShares,
+    #[msg("Not enough pool shares")]
+    InsufficientShares,
+    #[msg("Withdrawal would leave less than the reserve backing open positions")]
+    LiquidityLocked,
+    #[msg("Only the creator can add liquidity until the market runs on a Pyth price")]
+    CreatorPricedMarket,
+    #[msg("Prediction market expired: withdrawals wait for the Pyth resolution")]
+    AwaitingResolution,
 }

@@ -5,6 +5,8 @@ pub mod close_position;
 pub mod liquidate_position;
 pub mod resolve_market;
 pub mod update_mark_from_pyth;
+pub mod deposit_liquidity;
+pub mod withdraw_liquidity;
 
 pub use create_market::*;
 pub use set_mark_price::*;
@@ -13,3 +15,5 @@ pub use close_position::*;
 pub use liquidate_position::*;
 pub use resolve_market::*;
 pub use update_mark_from_pyth::*;
+pub use deposit_liquidity::*;
+pub use withdraw_liquidity::*;

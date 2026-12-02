@@ -69,9 +69,10 @@ pub fn handle_close_position(ctx: Context<ClosePosition>) -> Result<()> {
     // Payout = ekuitas kalau positif; kalau nggak, 0 (rugi max = seluruh jaminan).
     let payout: u64 = if equity > 0 { equity as u64 } else { 0 };
 
-    // Kurangi exposure pasar.
+    // Kurangi exposure pasar + agregat kolam bandar.
     {
         let market = &mut ctx.accounts.market;
+        market.remove_position(&ctx.accounts.position)?;
         if is_long {
             market.total_long = market.total_long.saturating_sub(position_size);
         } else {

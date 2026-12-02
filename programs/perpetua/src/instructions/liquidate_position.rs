@@ -75,9 +75,10 @@ pub fn handle_liquidate_position(ctx: Context<LiquidatePosition>) -> Result<()> 
         PerpetuaError::PositionHealthy
     );
 
-    // Kurangi exposure pasar.
+    // Kurangi exposure pasar + agregat kolam bandar.
     {
         let market = &mut ctx.accounts.market;
+        market.remove_position(&ctx.accounts.position)?;
         if is_long {
             market.total_long = market.total_long.saturating_sub(size);
         } else {

@@ -9,6 +9,19 @@ pub const POSITION_SEED: &[u8] = b"position";
 #[constant]
 pub const VAULT_SEED: &[u8] = b"vault";
 
+/// Akun bandar: PDA = ["lp", market, owner].
+#[constant]
+pub const LP_SEED: &[u8] = b"lp";
+
+/// Setoran awal minimum pembuat pasar (0.01 SOL): kolam nggak pernah lahir kosong.
+#[constant]
+pub const MIN_INITIAL_LIQUIDITY: u64 = 10_000_000;
+
+/// Saham yang dikunci permanen dari setoran awal (0.001 SOL, nggak punya siapa-siapa). Total saham nggak
+/// pernah balik ke 0, jadi harga per saham nggak bisa digelembungin buat nyolong setoran bandar berikutnya.
+#[constant]
+pub const DEAD_SHARES: u64 = 1_000_000;
+
 /// Harga & rasio pakai 6 desimal tetap (1_000_000 = 1.0).
 #[constant]
 pub const PRICE_ONE: u64 = 1_000_000;
@@ -31,6 +44,10 @@ pub const LIQUIDATION_BOUNTY_BPS: u64 = 100;
 
 /// Skala internal funding (resolusi index). 1e9 = 1.0.
 pub const FUNDING_SCALE: i128 = 1_000_000_000;
+
+/// Skala units kolam bandar (size * UNITS_SCALE / entry_price). 1e12 biar PnL gabungan meleset < 1 lamport
+/// per posisi dibanding hitungan per posisi di close_position.
+pub const UNITS_SCALE: u128 = 1_000_000_000_000;
 
 /// Funding velocity maksimum (FUNDING_SCALE per detik^2) saat skew penuh (|prop_skew|=1).
 /// Makin timpang long/short -> funding_rate makin ngebut (SIP-279). Ditune buat demo.

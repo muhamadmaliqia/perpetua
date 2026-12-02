@@ -190,10 +190,20 @@ fn ix_create_market_kind(program_id: Pubkey, user: &Pubkey, feed: Pubkey, market
             authority: *user,
             market,
             vault,
+            lp_position: lp_pda(&program_id, &market, user),
             system_program: system_program::ID,
         }
         .to_account_metas(None),
     )
+}
+
+// Akun bandar: ["lp", market, owner].
+fn lp_pda(program_id: &Pubkey, market: &Pubkey, owner: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(
+        &[perpetua::constants::LP_SEED, market.as_ref(), owner.as_ref()],
+        program_id,
+    )
+    .0
 }
 
 // F3+F2: resolve prediction market (permissionless, resolver siapa pun) dari akun harga Pyth.
@@ -865,4 +875,382 @@ fn test_update_mark_from_real_pyth_bytes() {
     let m = load_market(&svm, &market);
     assert_eq!(m.mark_price, 107_455_475, "harga SOL/USD asli mestinya kebaca $107.455475");
     assert_eq!(m.last_oracle_ts, REAL_PYTH_PUBLISH_TIME);
+}
+
+// ---------------------------------------------------------------------------------------------
+// KOLAM BANDAR (Des 2026): siapa aja bisa setor ke kolam lawan-dagang, dapet saham di nilai kolam
+// yang adil, dan narik lagi. Sebelumnya modal kolam kekunci selamanya.
+// ---------------------------------------------------------------------------------------------
+
+fn ix_deposit(program_id: Pubkey, provider: &Pubkey, market: Pubkey, vault: Pubkey, amount: u64) -> Instruction {
+    Instruction::new_with_bytes(
+        program_id,
+        &perpetua::instruction::DepositLiquidity { amount }.data(),
+        perpetua::accounts::DepositLiquidity {
+            provider: *provider,
+            market,
+            vault,
+            lp_position: lp_pda(&program_id, &market, provider),
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+    )
+}
+
+fn ix_withdraw(program_id: Pubkey, provider: &Pubkey, market: Pubkey, vault: Pubkey, shares: u64) -> Instruction {
+    Instruction::new_with_bytes(
+        program_id,
+        &perpetua::instruction::WithdrawLiquidity { shares }.data(),
+        perpetua::accounts::WithdrawLiquidity {
+            provider: *provider,
+            market,
+            vault,
+            lp_position: lp_pda(&program_id, &market, provider),
+        }
+        .to_account_metas(None),
+    )
+}
+
+fn ix_close(program_id: Pubkey, trader: &Pubkey, market: Pubkey, vault: Pubkey, position: Pubkey) -> Instruction {
+    Instruction::new_with_bytes(
+        program_id,
+        &perpetua::instruction::ClosePosition {}.data(),
+        perpetua::accounts::ClosePosition { trader: *trader, market, vault, position }.to_account_metas(None),
+    )
+}
+
+fn ix_liquidate(program_id: Pubkey, liquidator: &Pubkey, market: Pubkey, vault: Pubkey, owner: &Pubkey, position: Pubkey) -> Instruction {
+    Instruction::new_with_bytes(
+        program_id,
+        &perpetua::instruction::LiquidatePosition {}.data(),
+        perpetua::accounts::LiquidatePosition { liquidator: *liquidator, market, vault, owner: *owner, position }
+            .to_account_metas(None),
+    )
+}
+
+fn load_lp(svm: &LiteSVM, key: &Pubkey) -> perpetua::state::LpPosition {
+    let acc = svm.get_account(key).expect("lp account tidak ada");
+    let mut data: &[u8] = &acc.data;
+    perpetua::state::LpPosition::try_deserialize(&mut data).unwrap()
+}
+
+fn lamports(svm: &LiteSVM, key: &Pubkey) -> u64 {
+    svm.get_account(key).map(|a| a.lamports).unwrap_or(0)
+}
+
+/// Nilai kolam dari state on-chain, rumus yang sama persis dipakai deposit/withdraw (Market::pool_value).
+/// `now` = Some(t): akru funding dulu sampai t (yang dilakuin on-chain sebelum nilai kolam dihitung).
+fn pool_value_at(svm: &LiteSVM, market: &Pubkey, vault: &Pubkey, now: Option<i64>) -> i128 {
+    let acc = svm.get_account(vault).unwrap();
+    let rent_min = svm.minimum_balance_for_rent_exemption(acc.data.len());
+    let mut m = load_market(svm, market);
+    if let Some(t) = now {
+        m.accrue_funding(t);
+    }
+    m.pool_value(acc.lamports, rent_min).unwrap()
+}
+
+/// Dorong harga Pyth baru ke mark (terbit di `publish`, jam on-chain dimajuin ke situ).
+fn pyth_move(svm: &mut LiteSVM, program_id: Pubkey, keeper: &Keypair, market: Pubkey, pyth: Pubkey, feed: &Pubkey, dollars: i64, publish: i64) {
+    set_clock(svm, publish);
+    put_pyth(svm, pyth, pyth_data(feed, pyth_usd(dollars), 1_000_000, -8, publish, true), perpetua::constants::PYTH_RECEIVER_PROGRAM_ID);
+    // Instruksinya byte-identik tiap dipanggil: blockhash baru biar nggak ditolak AlreadyProcessed.
+    svm.expire_blockhash();
+    send(svm, ix_update_mark(program_id, &keeper.pubkey(), market, pyth), keeper);
+}
+
+/// Pembuat pasar = bandar pertama. Setor & tarik di harga 1 lamport/saham, DEAD_SHARES kekunci permanen,
+/// setoran awal di bawah minimum ditolak, saham lebih dari yang dipegang ditolak.
+#[test]
+fn test_lp_creator_is_first_house_and_can_exit() {
+    use perpetua::error::PerpetuaError as E;
+    let (mut svm, program_id) = setup();
+    let creator = Keypair::new();
+    let feed = Pubkey::new_unique();
+    let (market, vault, _p) = market_pdas(&program_id, &feed, &creator.pubkey());
+    let lp = lp_pda(&program_id, &market, &creator.pubkey());
+    svm.airdrop(&creator.pubkey(), 50 * SOL).unwrap();
+    let dead = perpetua::constants::DEAD_SHARES;
+
+    send(&mut svm, ix_create_market(program_id, &creator.pubkey(), feed, market, vault, PRICE_100, 2 * SOL, SKEW_BIG), &creator);
+    let m = load_market(&svm, &market);
+    assert_eq!(m.total_shares, 2 * SOL);
+    let l = load_lp(&svm, &lp);
+    assert_eq!((l.owner, l.market), (creator.pubkey(), market));
+    assert_eq!(l.shares, 2 * SOL - dead, "saham pembuat = setoran awal - DEAD_SHARES");
+    assert_eq!(l.deposited, 2 * SOL);
+    assert_eq!(pool_value_at(&svm, &market, &vault, None), (2 * SOL) as i128);
+
+    // Setor 1 SOL di nilai kolam 2 SOL / 2e9 saham -> 1e9 saham.
+    send(&mut svm, ix_deposit(program_id, &creator.pubkey(), market, vault, SOL), &creator);
+    assert_eq!(load_lp(&svm, &lp).shares, 3 * SOL - dead);
+    assert_eq!(load_market(&svm, &market).total_shares, 3 * SOL);
+
+    // Tarik 1e9 saham -> persis 1 SOL keluar dari vault.
+    let v0 = lamports(&svm, &vault);
+    send(&mut svm, ix_withdraw(program_id, &creator.pubkey(), market, vault, SOL), &creator);
+    assert_eq!(v0 - lamports(&svm, &vault), SOL);
+
+    // Tarik semua sisa saham pembuat -> 2 SOL - 0.001 SOL. Yang nyisa di kolam = nilai DEAD_SHARES doang.
+    let v1 = lamports(&svm, &vault);
+    send(&mut svm, ix_withdraw(program_id, &creator.pubkey(), market, vault, 2 * SOL - dead), &creator);
+    assert_eq!(v1 - lamports(&svm, &vault), 2 * SOL - dead);
+    assert_eq!(load_market(&svm, &market).total_shares, dead);
+    let l = load_lp(&svm, &lp);
+    assert_eq!((l.shares, l.deposited, l.withdrawn), (0, 3 * SOL, 3 * SOL - dead));
+    assert_eq!(pool_value_at(&svm, &market, &vault, None), dead as i128);
+
+    expect_err(&mut svm, ix_withdraw(program_id, &creator.pubkey(), market, vault, 1), &creator, err_code(E::InsufficientShares), "saham udah abis");
+    expect_err(&mut svm, ix_deposit(program_id, &creator.pubkey(), market, vault, 0), &creator, err_code(E::ZeroAmount), "setor 0");
+    expect_err(&mut svm, ix_withdraw(program_id, &creator.pubkey(), market, vault, 0), &creator, err_code(E::ZeroAmount), "tarik 0");
+
+    // Setoran awal di bawah 0.01 SOL -> ditolak.
+    let feed2 = Pubkey::new_unique();
+    let (m2, v2, _) = market_pdas(&program_id, &feed2, &creator.pubkey());
+    let below = perpetua::constants::MIN_INITIAL_LIQUIDITY - 1;
+    expect_err(&mut svm, ix_create_market(program_id, &creator.pubkey(), feed2, m2, v2, PRICE_100, below, SKEW_BIG), &creator, err_code(E::LiquidityTooSmall), "likuiditas awal kekecilan");
+}
+
+/// Bandar LUAR cuma boleh masuk kalau harga pasar udah dari Pyth: selama pembuat pasar masih bisa ngetik harga,
+/// duit orang lain di kolam bisa dia mainin. Begitu harga Pyth masuk (override pensiun), pintu kebuka.
+#[test]
+fn test_lp_outsider_needs_pyth_price() {
+    use perpetua::error::PerpetuaError as E;
+    let (mut svm, program_id) = setup();
+    let creator = Keypair::new();
+    let outsider = Keypair::new();
+    let feed = Pubkey::new_unique();
+    let pyth = Pubkey::new_unique();
+    let (market, vault, _p) = market_pdas(&program_id, &feed, &creator.pubkey());
+    svm.airdrop(&creator.pubkey(), 50 * SOL).unwrap();
+    svm.airdrop(&outsider.pubkey(), 50 * SOL).unwrap();
+    let t: i64 = 1_790_000_000;
+    set_clock(&mut svm, t);
+
+    send(&mut svm, ix_create_market(program_id, &creator.pubkey(), feed, market, vault, PRICE_100, 2 * SOL, SKEW_BIG), &creator);
+    expect_err(&mut svm, ix_deposit(program_id, &outsider.pubkey(), market, vault, SOL), &outsider, err_code(E::CreatorPricedMarket), "bandar luar di pasar harga-pembuat");
+
+    // Keeper siapa pun dorong harga Pyth -> override pembuat pensiun -> bandar luar boleh masuk.
+    pyth_move(&mut svm, program_id, &outsider, market, pyth, &feed, 100, t);
+    expect_err(&mut svm, ix_set_price(program_id, &creator.pubkey(), market, PRICE_110), &creator, err_code(E::CreatorPriceRetired), "override abis ada harga Pyth");
+    send(&mut svm, ix_deposit(program_id, &outsider.pubkey(), market, vault, SOL), &outsider);
+    let l = load_lp(&svm, &lp_pda(&program_id, &market, &outsider.pubkey()));
+    assert_eq!((l.owner, l.shares, l.deposited), (outsider.pubkey(), SOL, SOL));
+    assert_eq!(load_market(&svm, &market).total_shares, 3 * SOL);
+}
+
+/// Nilai kolam ngitung untung trader yang BELUM ditutup: bandar yang masuk pas trader lagi untung bayar harga
+/// saham yang udah turun (nggak numpang rugi yang udah kejadian), dan pas trader nutup, harga saham nggak geser.
+/// Bandar baru narik semua -> balik persis modalnya. Rugi 1 SOL ditanggung bandar yang udah ada pas harga naik.
+#[test]
+fn test_lp_fair_value_counts_open_pnl() {
+    let (mut svm, program_id) = setup();
+    let creator = Keypair::new();
+    let outsider = Keypair::new();
+    let trader = Keypair::new();
+    let feed = Pubkey::new_unique();
+    let pyth = Pubkey::new_unique();
+    let (market, vault, _p) = market_pdas(&program_id, &feed, &creator.pubkey());
+    let (_, _, position) = market_pdas(&program_id, &feed, &trader.pubkey());
+    for k in [&creator, &outsider, &trader] {
+        svm.airdrop(&k.pubkey(), 50 * SOL).unwrap();
+    }
+    let t: i64 = 1_790_000_000;
+    set_clock(&mut svm, t);
+    send(&mut svm, ix_create_market(program_id, &creator.pubkey(), feed, market, vault, PRICE_100, 10 * SOL, SKEW_BIG), &creator);
+    pyth_move(&mut svm, program_id, &outsider, market, pyth, &feed, 100, t);
+
+    // Trader LONG 5x jaminan 2 SOL (notional 10 SOL) di $100, lalu Pyth $110: untung belum ditutup +1 SOL.
+    send(&mut svm, ix_open(program_id, &trader.pubkey(), market, vault, position, 2 * SOL, 5, true), &trader);
+    assert_eq!(pool_value_at(&svm, &market, &vault, None), (10 * SOL) as i128);
+    pyth_move(&mut svm, program_id, &outsider, market, pyth, &feed, 110, t + 10);
+    assert_eq!(pool_value_at(&svm, &market, &vault, None), (9 * SOL) as i128, "kolam utang 1 SOL ke trader");
+
+    // Bandar baru setor 9 SOL di harga 0.9 lamport/saham -> 10e9 saham (bukan 9e9).
+    send(&mut svm, ix_deposit(program_id, &outsider.pubkey(), market, vault, 9 * SOL), &outsider);
+    let lp_out = lp_pda(&program_id, &market, &outsider.pubkey());
+    assert_eq!(load_lp(&svm, &lp_out).shares, 10 * SOL);
+    assert_eq!(pool_value_at(&svm, &market, &vault, None), (18 * SOL) as i128);
+
+    // Trader nutup: dibayar 3 SOL. Nilai kolam per saham NGGAK geser (18 SOL / 20e9 saham, sebelum & sesudah).
+    let v0 = lamports(&svm, &vault);
+    send(&mut svm, ix_close(program_id, &trader.pubkey(), market, vault, position), &trader);
+    assert_eq!(v0 - lamports(&svm, &vault), 3 * SOL);
+    assert_eq!(pool_value_at(&svm, &market, &vault, None), (18 * SOL) as i128);
+
+    // Bandar baru narik semua -> balik persis 9 SOL.
+    let v1 = lamports(&svm, &vault);
+    send(&mut svm, ix_withdraw(program_id, &outsider.pubkey(), market, vault, 10 * SOL), &outsider);
+    assert_eq!(v1 - lamports(&svm, &vault), 9 * SOL);
+    let l = load_lp(&svm, &lp_out);
+    assert_eq!((l.shares, l.deposited, l.withdrawn), (0, 9 * SOL, 9 * SOL));
+}
+
+/// Jalur cerita demo: orang asing jadi bandar, trader kena likuidasi, kolam dapet jaminannya (dikurangi bounty),
+/// bandar narik lebih dari yang disetor. Selama posisi kebuka, cadangan ngunci penarikan.
+#[test]
+fn test_lp_earns_when_trader_liquidated() {
+    use perpetua::error::PerpetuaError as E;
+    let (mut svm, program_id) = setup();
+    let creator = Keypair::new();
+    let outsider = Keypair::new();
+    let trader = Keypair::new();
+    let liquidator = Keypair::new();
+    let feed = Pubkey::new_unique();
+    let pyth = Pubkey::new_unique();
+    let (market, vault, _p) = market_pdas(&program_id, &feed, &creator.pubkey());
+    let (_, _, position) = market_pdas(&program_id, &feed, &trader.pubkey());
+    for k in [&creator, &outsider, &trader, &liquidator] {
+        svm.airdrop(&k.pubkey(), 50 * SOL).unwrap();
+    }
+    let t: i64 = 1_790_000_000;
+    set_clock(&mut svm, t);
+    send(&mut svm, ix_create_market(program_id, &creator.pubkey(), feed, market, vault, PRICE_100, 2 * SOL, SKEW_BIG), &creator);
+    pyth_move(&mut svm, program_id, &liquidator, market, pyth, &feed, 100, t);
+    send(&mut svm, ix_deposit(program_id, &outsider.pubkey(), market, vault, 2 * SOL), &outsider);
+    let lp_out = lp_pda(&program_id, &market, &outsider.pubkey());
+    assert_eq!(load_lp(&svm, &lp_out).shares, 2 * SOL);
+
+    // Trader LONG 10x jaminan 1 SOL (notional 10 SOL). Cadangan 10 SOL > nilai kolam 4 SOL -> penarikan kekunci.
+    send(&mut svm, ix_open(program_id, &trader.pubkey(), market, vault, position, SOL, 10, true), &trader);
+    assert_eq!(load_market(&svm, &market).pool_reserve(), 10 * SOL);
+    expect_err(&mut svm, ix_withdraw(program_id, &outsider.pubkey(), market, vault, SOL), &outsider, err_code(E::LiquidityLocked), "narik pas posisi kebuka");
+
+    // Pyth $90 (-10%): ekuitas trader 0 <= maintenance 0.5 SOL -> dilikuidasi, bounty 1% x 10 SOL = 0.1 SOL.
+    pyth_move(&mut svm, program_id, &liquidator, market, pyth, &feed, 90, t + 10);
+    send(&mut svm, ix_liquidate(program_id, &liquidator.pubkey(), market, vault, &trader.pubkey(), position), &liquidator);
+    // Kolam: 2 + 2 + jaminan 1 - bounty 0.1 = 4.9 SOL buat 4e9 saham.
+    assert_eq!(pool_value_at(&svm, &market, &vault, None), 4_900_000_000);
+
+    // Setoran debu yang nggak cukup buat 1 saham ditolak (bukan diem-diem ilang).
+    expect_err(&mut svm, ix_deposit(program_id, &outsider.pubkey(), market, vault, 1), &outsider, err_code(E::ZeroShares), "setoran debu");
+
+    // Bandar asing narik semua: 2e9 x 4.9 / 4 = 2.45 SOL (modal 2 SOL, untung 0.45 SOL).
+    let v0 = lamports(&svm, &vault);
+    send(&mut svm, ix_withdraw(program_id, &outsider.pubkey(), market, vault, 2 * SOL), &outsider);
+    assert_eq!(v0 - lamports(&svm, &vault), 2_450_000_000);
+    let l = load_lp(&svm, &lp_out);
+    assert_eq!((l.deposited, l.withdrawn), (2 * SOL, 2_450_000_000));
+
+    // Pembuat pasar juga narik semua: (2e9 - 1e6) x 2.45 / 2 = 2.448775 SOL. Sisa kolam = nilai DEAD_SHARES.
+    let dead = perpetua::constants::DEAD_SHARES;
+    let v1 = lamports(&svm, &vault);
+    send(&mut svm, ix_withdraw(program_id, &creator.pubkey(), market, vault, 2 * SOL - dead), &creator);
+    assert_eq!(v1 - lamports(&svm, &vault), 2_448_775_000);
+    assert_eq!(pool_value_at(&svm, &market, &vault, None), 1_225_000);
+}
+
+/// Cadangan = exposure bersih posisi yang kebuka (selisih long-short). Bandar boleh narik sampai mepet cadangan,
+/// lewat 1 lamport ditolak. Posisi ditutup -> cadangan lepas.
+#[test]
+fn test_lp_reserve_backs_open_positions() {
+    use perpetua::error::PerpetuaError as E;
+    let (mut svm, program_id) = setup();
+    let creator = Keypair::new();
+    let feed = Pubkey::new_unique();
+    let (market, vault, position) = market_pdas(&program_id, &feed, &creator.pubkey());
+    svm.airdrop(&creator.pubkey(), 50 * SOL).unwrap();
+    let dead = perpetua::constants::DEAD_SHARES;
+
+    send(&mut svm, ix_create_market(program_id, &creator.pubkey(), feed, market, vault, PRICE_100, 20 * SOL, SKEW_BIG), &creator);
+    send(&mut svm, ix_open(program_id, &creator.pubkey(), market, vault, position, SOL, 5, true), &creator);
+    assert_eq!(load_market(&svm, &market).pool_reserve(), 5 * SOL);
+    assert_eq!(pool_value_at(&svm, &market, &vault, None), (20 * SOL) as i128);
+
+    // Nilai kolam 20, cadangan 5 -> maksimal 15 SOL. 15 SOL + 1 lamport ditolak, 15 SOL pas lolos.
+    expect_err(&mut svm, ix_withdraw(program_id, &creator.pubkey(), market, vault, 15 * SOL + 1), &creator, err_code(E::LiquidityLocked), "lewat cadangan");
+    let v0 = lamports(&svm, &vault);
+    send(&mut svm, ix_withdraw(program_id, &creator.pubkey(), market, vault, 15 * SOL), &creator);
+    assert_eq!(v0 - lamports(&svm, &vault), 15 * SOL);
+
+    // Posisi ditutup (impas) -> cadangan 0 -> sisa saham pembuat bisa ditarik semua.
+    send(&mut svm, ix_close(program_id, &creator.pubkey(), market, vault, position), &creator);
+    assert_eq!(load_market(&svm, &market).pool_reserve(), 0);
+    let v1 = lamports(&svm, &vault);
+    send(&mut svm, ix_withdraw(program_id, &creator.pubkey(), market, vault, 5 * SOL - dead), &creator);
+    assert_eq!(v1 - lamports(&svm, &vault), 5 * SOL - dead);
+}
+
+/// Prediksi: setoran tutup pas jatuh tempo (hasilnya udah kejadian di dunia nyata). Penarikan nunggu putusan Pyth
+/// (nggak boleh kabur sebelum kolam bayar pemenang); lewat jendela resolusi tanpa putusan, boleh lagi. Abis resolve,
+/// bandar bisa narik sementara pemenang belum nutup, dan pemenang tetep dibayar penuh.
+#[test]
+fn test_lp_prediction_waits_for_resolution() {
+    use perpetua::error::PerpetuaError as E;
+    let (mut svm, program_id) = setup();
+    let creator = Keypair::new();
+    let outsider = Keypair::new();
+    let feed = Pubkey::new_unique();
+    let pyth = Pubkey::new_unique();
+    svm.airdrop(&creator.pubkey(), 50 * SOL).unwrap();
+    svm.airdrop(&outsider.pubkey(), 50 * SOL).unwrap();
+    let kind = perpetua::constants::MARKET_KIND_PREDICTION;
+    let window = perpetua::constants::RESOLVE_WINDOW_SECONDS;
+    let now = svm.get_sysvar::<Clock>().unix_timestamp;
+    let (e1, e2) = (now + 3600, now + 60);
+    let (m1, v1, p1) = market_pdas_exp(&program_id, &feed, &creator.pubkey(), e1);
+    let (m2, v2, _) = market_pdas_exp(&program_id, &feed, &creator.pubkey(), e2);
+    let dead = perpetua::constants::DEAD_SHARES;
+
+    send(&mut svm, ix_create_market_kind(program_id, &creator.pubkey(), feed, m1, v1, PRICE_100, 5 * SOL, SKEW_BIG, kind, e1), &creator);
+    send(&mut svm, ix_create_market_kind(program_id, &creator.pubkey(), feed, m2, v2, PRICE_100, SOL, SKEW_BIG, kind, e2), &creator);
+    // Harga awal ronde masih ketikan pembuat (belum dari Pyth) -> bandar luar ditolak, pembuat boleh.
+    expect_err(&mut svm, ix_deposit(program_id, &outsider.pubkey(), m1, v1, SOL), &outsider, err_code(E::CreatorPricedMarket), "bandar luar di ronde harga-pembuat");
+    send(&mut svm, ix_deposit(program_id, &creator.pubkey(), m1, v1, SOL), &creator);
+    send(&mut svm, ix_open(program_id, &creator.pubkey(), m1, v1, p1, SOL, 2, true), &creator);
+
+    // Lewat jatuh tempo, belum diputus: setor ditolak, tarik nunggu putusan.
+    set_clock(&mut svm, e1 + 10);
+    expect_err(&mut svm, ix_deposit(program_id, &creator.pubkey(), m1, v1, SOL), &creator, err_code(E::MarketExpired), "setor abis jatuh tempo");
+    expect_err(&mut svm, ix_withdraw(program_id, &creator.pubkey(), m1, v1, SOL), &creator, err_code(E::AwaitingResolution), "tarik sebelum putusan");
+    // Ronde 2 (jatuh tempo e2) juga masih di jendela resolusi -> nunggu.
+    expect_err(&mut svm, ix_withdraw(program_id, &creator.pubkey(), m2, v2, SOL / 2), &creator, err_code(E::AwaitingResolution), "ronde 2 masih di jendela");
+
+    // Pyth $120 -> resolve. Setor abis resolve ditolak.
+    put_pyth(&mut svm, pyth, pyth_data(&feed, pyth_usd(120), 1_000_000, -8, e1 + 5, true), perpetua::constants::PYTH_RECEIVER_PROGRAM_ID);
+    send(&mut svm, ix_resolve(program_id, &creator.pubkey(), m1, pyth), &creator);
+    expect_err(&mut svm, ix_deposit(program_id, &creator.pubkey(), m1, v1, SOL), &creator, err_code(E::AlreadyResolved), "setor abis resolve");
+
+    // Nilai kolam di harga putusan: vault 5 + 1 + jaminan 1 = 7, klaim pemenang 1 + 2 x 20% = 1.4 -> 5.6 SOL.
+    // Udah final, cadangan 0: bandar narik semua (6e9 - 1e6 saham) walau pemenang belum nutup.
+    assert_eq!(load_market(&svm, &m1).pool_reserve(), 0);
+    assert_eq!(pool_value_at(&svm, &m1, &v1, None), 5_600_000_000);
+    let v0 = lamports(&svm, &v1);
+    send(&mut svm, ix_withdraw(program_id, &creator.pubkey(), m1, v1, 6 * SOL - dead), &creator);
+    assert_eq!(v0 - lamports(&svm, &v1), 5_599_066_666);
+    // Pemenang nutup belakangan -> tetep dibayar penuh 1.4 SOL.
+    let v2_before = lamports(&svm, &v1);
+    send(&mut svm, ix_close(program_id, &creator.pubkey(), m1, v1, p1), &creator);
+    assert_eq!(v2_before - lamports(&svm, &v1), 1_400_000_000);
+
+    // Ronde 2 lewat jendela resolusi tanpa putusan -> nggak bakal diputus, duit bandar boleh keluar.
+    set_clock(&mut svm, e2 + window + 1);
+    let v3 = lamports(&svm, &v2);
+    send(&mut svm, ix_withdraw(program_id, &creator.pubkey(), m2, v2, SOL - dead), &creator);
+    assert_eq!(v3 - lamports(&svm, &v2), SOL - dead);
+}
+
+/// Nilai kolam pakai harga keluar per sisi (aturan yang sama kayak close), jadi buka posisi nggak ngubah nilai kolam
+/// (premium skew-nya balik kalau ditutup), dan nutup posisi juga nggak, termasuk abis funding jalan 10 menit.
+#[test]
+fn test_lp_value_steady_across_open_and_close() {
+    let (mut svm, program_id) = setup();
+    let creator = Keypair::new();
+    let feed = Pubkey::new_unique();
+    let (market, vault, position) = market_pdas(&program_id, &feed, &creator.pubkey());
+    svm.airdrop(&creator.pubkey(), 50 * SOL).unwrap();
+    let close_enough = |a: i128, b: i128, what: &str| assert!((a - b).abs() <= 2, "{}: {} vs {}", what, a, b);
+
+    // Pasar demo: depth 25 SOL, LONG 0.5 x 5 = 2.5 SOL -> fill +5%.
+    send(&mut svm, ix_create_market(program_id, &creator.pubkey(), feed, market, vault, 150_000_000, 2 * SOL, SKEW_DEMO), &creator);
+    send(&mut svm, ix_open(program_id, &creator.pubkey(), market, vault, position, SOL / 2, 5, true), &creator);
+    close_enough(pool_value_at(&svm, &market, &vault, None), (2 * SOL) as i128, "abis buka");
+
+    // Funding jalan 10 menit (long bayar). Nilai kolam (diakru ke detik ini) == nilai kolam sesudah ditutup.
+    let t1 = svm.get_sysvar::<Clock>().unix_timestamp + 600;
+    set_clock(&mut svm, t1);
+    let before_close = pool_value_at(&svm, &market, &vault, Some(t1));
+    assert!(before_close > (2 * SOL) as i128, "funding long mestinya masuk kolam");
+    send(&mut svm, ix_close(program_id, &creator.pubkey(), market, vault, position), &creator);
+    close_enough(pool_value_at(&svm, &market, &vault, None), before_close, "abis tutup");
 }

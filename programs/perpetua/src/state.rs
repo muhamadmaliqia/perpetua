@@ -44,6 +44,19 @@ pub struct Market {
     /// Bump PDA vault (kolam lamports lawan-dagang).
     pub vault_bump: u8,
     pub bump: u8,
+    /// Kolam bandar: total saham kolam yang beredar, termasuk DEAD_SHARES yang dikunci permanen pas
+    /// pasar dibuat (biar harga saham nggak bisa dimainin). Saham = klaim pro-rata atas nilai kolam.
+    pub total_shares: u64,
+    /// Jaminan trader yang lagi kekunci di vault, per sisi (lamports). Ini punya trader, bukan kolam.
+    pub long_collateral: u64,
+    pub short_collateral: u64,
+    /// Jumlah size * UNITS_SCALE / entry_price semua posisi per sisi. PnL gabungan satu sisi di harga p =
+    /// units * p / UNITS_SCALE - total notional, jadi nilai kolam kehitung tanpa muter semua posisi.
+    pub long_units: u128,
+    pub short_units: u128,
+    /// Jumlah size * entry_funding semua posisi per sisi, buat funding gabungan (cermin funding_owed).
+    pub long_funding_basis: i128,
+    pub short_funding_basis: i128,
 }
 
 /// Posisi satu trader di satu pasar (satu posisi per (owner, market) di v1).
@@ -149,6 +162,119 @@ impl Market {
         self.funding_rate = new_rate;
         self.last_funding_ts = now;
     }
+
+    /// Prediksi yang udah resolve: harga final, funding beku, settle di resolution_price tanpa premium.
+    pub fn is_settled(&self) -> bool {
+        self.market_kind == crate::constants::MARKET_KIND_PREDICTION && self.resolved
+    }
+
+    /// Catat posisi baru ke agregat kolam (open_position). remove_position nyabut angka yang sama persis.
+    pub fn add_position(&mut self, p: &Position) -> Result<()> {
+        use crate::error::PerpetuaError;
+        let units = Self::position_units(p)?;
+        let basis = (p.size as i128).saturating_mul(p.entry_funding);
+        if p.is_long {
+            self.long_collateral = self.long_collateral.checked_add(p.collateral).ok_or(PerpetuaError::MathOverflow)?;
+            self.long_units = self.long_units.checked_add(units).ok_or(PerpetuaError::MathOverflow)?;
+            self.long_funding_basis = self.long_funding_basis.saturating_add(basis);
+        } else {
+            self.short_collateral = self.short_collateral.checked_add(p.collateral).ok_or(PerpetuaError::MathOverflow)?;
+            self.short_units = self.short_units.checked_add(units).ok_or(PerpetuaError::MathOverflow)?;
+            self.short_funding_basis = self.short_funding_basis.saturating_add(basis);
+        }
+        Ok(())
+    }
+
+    /// Cabut posisi dari agregat kolam (close / liquidate).
+    pub fn remove_position(&mut self, p: &Position) -> Result<()> {
+        let units = Self::position_units(p)?;
+        let basis = (p.size as i128).saturating_mul(p.entry_funding);
+        if p.is_long {
+            self.long_collateral = self.long_collateral.saturating_sub(p.collateral);
+            self.long_units = self.long_units.saturating_sub(units);
+            self.long_funding_basis = self.long_funding_basis.saturating_sub(basis);
+        } else {
+            self.short_collateral = self.short_collateral.saturating_sub(p.collateral);
+            self.short_units = self.short_units.saturating_sub(units);
+            self.short_funding_basis = self.short_funding_basis.saturating_sub(basis);
+        }
+        Ok(())
+    }
+
+    fn position_units(p: &Position) -> Result<u128> {
+        use crate::error::PerpetuaError;
+        require!(p.entry_price > 0, PerpetuaError::InvalidPrice);
+        Ok((p.size as u128)
+            .checked_mul(crate::constants::UNITS_SCALE)
+            .ok_or(PerpetuaError::MathOverflow)?
+            / p.entry_price as u128)
+    }
+
+    /// Klaim semua trader di satu sisi kalau sisi itu ditutup sekarang (lamports, minimal 0): jaminan + PnL di
+    /// harga keluar sisi itu - funding. Minimal 0 karena sisi yang bangkrut nggak bisa nagih kolam, dan ruginya
+    /// mentok di jaminan yang udah ada di vault. Panggil abis accrue_funding.
+    pub fn side_claim(&self, is_long: bool) -> Result<i128> {
+        use crate::error::PerpetuaError;
+        let (size, collateral, units, basis) = if is_long {
+            (self.total_long, self.long_collateral, self.long_units, self.long_funding_basis)
+        } else {
+            (self.total_short, self.short_collateral, self.short_units, self.short_funding_basis)
+        };
+        if size == 0 {
+            return Ok(0);
+        }
+        let settled = self.is_settled();
+        let mark = if settled { self.resolution_price } else { self.mark_price };
+        require!(mark > 0, PerpetuaError::InvalidPrice);
+        // Harga keluar sisi ini kalau ditutup sekaligus: ikut skew, aturan yang sama kayak close_position,
+        // jadi buka lalu langsung nilai kolam = nggak berubah (premiumnya balik). Prediksi resolve = harga putusan.
+        let exit = if settled { mark } else { self.exit_price(mark, size, is_long)? };
+        let value = units
+            .checked_mul(exit as u128)
+            .ok_or(PerpetuaError::MathOverflow)?
+            / crate::constants::UNITS_SCALE;
+        let value = i128::try_from(value).map_err(|_| PerpetuaError::MathOverflow)?;
+        let pnl = if is_long { value - size as i128 } else { size as i128 - value };
+        // funding_owed gabungan (+ = sisi ini bayar ke kolam), cermin Position::funding_owed.
+        let raw = (size as i128)
+            .saturating_mul(self.cumulative_funding)
+            .saturating_sub(basis)
+            / crate::constants::FUNDING_SCALE;
+        let funding = if is_long { raw } else { -raw };
+        Ok((collateral as i128 + pnl - funding).max(0))
+    }
+
+    /// Nilai kolam bandar (lamports, bisa negatif = kolam bangkrut): isi vault - rent - klaim trader dua sisi.
+    /// Untung/rugi posisi yang masih kebuka udah keitung, jadi setor/tarik selalu di harga yang adil: nggak ada
+    /// yang bisa nyetor pas trader lagi rugi lalu kabur bawa untungnya, atau narik duluan sebelum kolam bayar.
+    pub fn pool_value(&self, vault_lamports: u64, rent_min: u64) -> Result<i128> {
+        Ok(vault_lamports as i128 - rent_min as i128 - self.side_claim(true)? - self.side_claim(false)?)
+    }
+
+    /// Cadangan yang wajib ditinggal di kolam buat posisi yang lagi kebuka = exposure bersih kolam (selisih
+    /// notional long dan short). Prediksi yang udah resolve nggak punya risiko harga lagi -> 0.
+    pub fn pool_reserve(&self) -> u64 {
+        if self.is_settled() {
+            0
+        } else {
+            self.total_long.abs_diff(self.total_short)
+        }
+    }
+}
+
+/// Bagian satu bandar (penyedia likuiditas) di kolam satu pasar. Satu akun per (pasar, pemilik).
+/// Pembuat pasar dapet akun ini otomatis pas create_market (setoran awalnya jadi saham).
+#[account]
+#[derive(InitSpace)]
+pub struct LpPosition {
+    pub owner: Pubkey,
+    pub market: Pubkey,
+    /// Saham kolam yang dipegang. Nilainya = shares * pool_value / total_shares.
+    pub shares: u64,
+    /// Total lamports yang pernah disetor & ditarik, buat nampilin untung/rugi bandar di layar.
+    pub deposited: u64,
+    pub withdrawn: u64,
+    pub bump: u8,
 }
 
 /// Kolam lamports lawan-dagang (vAMM sederhana v1). Akun milik-program yang

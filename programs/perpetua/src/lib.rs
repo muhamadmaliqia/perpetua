@@ -77,4 +77,15 @@ pub mod perpetua {
     pub fn resolve_market(ctx: Context<ResolveMarket>) -> Result<()> {
         crate::instructions::resolve_market::handle_resolve_market(ctx)
     }
+
+    /// Jadi bandar: setor SOL ke kolam lawan-dagang, dapet saham di nilai kolam yang adil
+    /// (untung/rugi posisi yang masih kebuka udah keitung).
+    pub fn deposit_liquidity(ctx: Context<DepositLiquidity>, amount: u64) -> Result<()> {
+        crate::instructions::deposit_liquidity::handle_deposit_liquidity(ctx, amount)
+    }
+
+    /// Bandar tarik bagiannya: tukar saham jadi SOL, kolam tetep nyisain cadangan buat posisi kebuka.
+    pub fn withdraw_liquidity(ctx: Context<WithdrawLiquidity>, shares: u64) -> Result<()> {
+        crate::instructions::withdraw_liquidity::handle_withdraw_liquidity(ctx, shares)
+    }
 }

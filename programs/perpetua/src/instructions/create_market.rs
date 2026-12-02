@@ -4,7 +4,7 @@ use anchor_lang::system_program;
 use crate::{
     constants::*,
     error::PerpetuaError,
-    state::{Market, Vault},
+    state::{LpPosition, Market, Vault},
 };
 
 #[derive(Accounts)]
@@ -37,6 +37,15 @@ pub struct CreateMarket<'info> {
         bump
     )]
     pub vault: Account<'info, Vault>,
+    /// Pembuat pasar = bandar pertama: setoran awalnya jadi saham kolam, bisa ditarik lagi.
+    #[account(
+        init,
+        payer = authority,
+        space = 8 + LpPosition::INIT_SPACE,
+        seeds = [LP_SEED, market.key().as_ref(), authority.key().as_ref()],
+        bump
+    )]
+    pub lp_position: Account<'info, LpPosition>,
     pub system_program: Program<'info, System>,
 }
 
@@ -51,6 +60,10 @@ pub fn handle_create_market(
 ) -> Result<()> {
     require!(initial_price > 0, PerpetuaError::InvalidPrice);
     require!(skew_scale > 0, PerpetuaError::InvalidSkewScale);
+    require!(
+        initial_liquidity >= MIN_INITIAL_LIQUIDITY,
+        PerpetuaError::LiquidityTooSmall
+    );
     require!(
         market_kind == MARKET_KIND_PERP || market_kind == MARKET_KIND_PREDICTION,
         PerpetuaError::InvalidMarketKind
@@ -90,16 +103,31 @@ pub fn handle_create_market(
     market.last_oracle_ts = 0;
     market.vault_bump = ctx.bumps.vault;
     market.bump = ctx.bumps.market;
+    // Kolam lahir dengan harga 1 lamport per saham. DEAD_SHARES dari setoran awal dikunci permanen.
+    market.total_shares = initial_liquidity;
+    market.long_collateral = 0;
+    market.short_collateral = 0;
+    market.long_units = 0;
+    market.short_units = 0;
+    market.long_funding_basis = 0;
+    market.short_funding_basis = 0;
+
+    let market_key = market.key();
+    let lp = &mut ctx.accounts.lp_position;
+    lp.owner = ctx.accounts.authority.key();
+    lp.market = market_key;
+    lp.shares = initial_liquidity - DEAD_SHARES;
+    lp.deposited = initial_liquidity;
+    lp.withdrawn = 0;
+    lp.bump = ctx.bumps.lp_position;
 
     // Setor likuiditas awal ke kolam lawan-dagang.
-    if initial_liquidity > 0 {
-        let cpi_accounts = system_program::Transfer {
-            from: ctx.accounts.authority.to_account_info(),
-            to: ctx.accounts.vault.to_account_info(),
-        };
-        let cpi_ctx = CpiContext::new(anchor_lang::system_program::ID, cpi_accounts);
-        system_program::transfer(cpi_ctx, initial_liquidity)?;
-    }
+    let cpi_accounts = system_program::Transfer {
+        from: ctx.accounts.authority.to_account_info(),
+        to: ctx.accounts.vault.to_account_info(),
+    };
+    let cpi_ctx = CpiContext::new(anchor_lang::system_program::ID, cpi_accounts);
+    system_program::transfer(cpi_ctx, initial_liquidity)?;
 
     msg!(
         "Market ignited: vault={} price={} liq={} kind={} expiry={}",
