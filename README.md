@@ -26,9 +26,37 @@ permissionless and instant:
 - **Prediction markets are the same engine with an expiry**: when it expires, *anyone* can
   resolve it and the contract locks a verified Pyth price published within two hours after expiry. Nobody
   types the result in, not even the market's creator.
+- **Anyone can be the house.** Every market's pool is owned through shares. Add SOL to any pool and you earn
+  what its traders lose (and pay what they win); withdraw whenever the pool isn't backing open positions.
+  Shares are priced at the pool's fair value, open positions included, so nobody can buy in cheap before a
+  loss lands or cash out early before a payout.
 
 Perps on predictions already exists. *Permissionless, instant, any-feed market
-**creation*** is the wedge.
+**creation***, with liquidity anyone can provide, is the wedge.
+
+---
+
+## Built during the hackathon
+
+Perpetua started before this hackathon opened: the engine (permissionless markets on any Pyth feed, skew-priced
+perps, funding, liquidation, prediction rounds resolved from Pyth) was built in September and October 2026, and its
+commits are dated that way. **What we added during the hackathon (December 2026) is the house pool:**
+
+- `deposit_liquidity` / `withdraw_liquidity` and an `LpPosition` account per (market, provider). Before this, a
+  pool's liquidity came only from the market's creator and was locked forever: SOL left the vault only as trader
+  payouts and liquidation bounties.
+- A fair pool value (`Market::pool_value`): vault balance minus what both sides of open positions could take out
+  right now, each side valued at its skew-adjusted exit price, PnL and funding included, never below zero for a
+  bankrupt side. It is computed from per-side aggregates kept by every open / close / liquidate, so it costs the
+  same with 1 or 10,000 positions.
+- Safety rules: the market creator's seed becomes the first shares (minus 0.001 SOL of permanently locked shares,
+  so the share price can't be inflated to skim later deposits); withdrawals must leave a reserve equal to the net
+  open interest; a prediction round takes no new liquidity after expiry and holds withdrawals until Pyth resolves
+  it; and **outside liquidity is only accepted once a market runs on a Pyth price**, since until then its creator
+  can still set a demo price.
+- The **BE THE HOUSE** panel in the app (pool value, return since ignite, your share and PnL, add / withdraw with
+  the exact amount the program will pay), 7 new program tests, and `app/e2e-lp.mjs`, which checks every pool
+  number the UI shows against the chain to the lamport.
 
 ---
 
@@ -40,6 +68,8 @@ Perps on predictions already exists. *Permissionless, instant, any-feed market
             │  program     │                            │  mark_price, OI …    │
             │  (Anchor)    │   open / close / liquidate ├──────────────────────┤
    trader ─▶│              │◀──────────────────────────▶│ Position PDA (/user) │
+            │              │   deposit / withdraw       ├──────────────────────┤
+  the house▶│              │◀──────────────────────────▶│ LpPosition PDA (/user)│
             └──────┬───────┘                            ├──────────────────────┤
                    │  SOL in/out                        │ Vault PDA (liquidity)│
                    ▼                                     └──────────────────────┘
@@ -54,11 +84,14 @@ Perps on predictions already exists. *Permissionless, instant, any-feed market
 | `Market` | `["market", feed, expiry]` | authority, oracle feed, mark price, open interest, skew/funding, kind + expiry, resolution price, last Pyth publish time. A perp uses expiry 0 (one perp per feed); every prediction round has its own expiry, so a feed can host new rounds forever |
 | `Position` | `["position", market, owner]` | side, size, collateral, entry price |
 | `Vault` | `["vault", market]` | the liquidity pool (native SOL) |
+| `LpPosition` | `["lp", market, owner]` | one provider's pool shares, plus lifetime SOL deposited and withdrawn |
 
 **Instructions**
 | Instruction | What it does |
 |---|---|
-| `create_market` | Ignite a perp (expiry 0) *or* a new prediction round (with expiry) for a feed + seed initial liquidity, *permissionless* |
+| `create_market` | Ignite a perp (expiry 0) *or* a new prediction round (with expiry) for a feed + seed at least 0.01 SOL of liquidity, which becomes the pool's first shares, *permissionless* |
+| `deposit_liquidity` | **Be the house:** add SOL to a market's pool for shares at the pool's fair value. Anyone, once the market runs on a Pyth price; before that only its creator |
+| `withdraw_liquidity` | Redeem shares for SOL at the pool's fair value, keeping a reserve equal to the net open interest; prediction rounds wait for the Pyth resolution after expiry |
 | `open_position` | Long/short with leverage at a skew-adjusted fill (your size moves your price); collateral locked into the vault |
 | `close_position` | Settle at the skew-adjusted exit price (same rule as the fill, so an instant round trip is flat) or at the locked resolution price; payout = `max(0, equity)` |
 | `liquidate_position` | **Permissionless** force-close when equity, valued at the exit price, is ≤ 5% of notional; liquidator earns a 1% bounty |
@@ -71,8 +104,11 @@ Pyth accounts are decoded by hand in `programs/perpetua/src/pyth.rs` (layout mir
 the SDK pulls in the monolithic `solana-program` crate, which clashes with Agave 4.x.
 
 The app's trading math (fill and exit price with skew premium, funding accrual, equity after funding,
-liquidation price) lives in `app/src/engine.ts`, a line-for-line mirror of the program (same
-integer rounding). `app/e2e-engine.mjs` checks it against the chain to the lamport.
+liquidation price, pool value and shares) lives in `app/src/engine.ts`, a line-for-line mirror of the program
+(same integer rounding). `app/e2e-engine.mjs` and `app/e2e-lp.mjs` check it against the chain to the lamport.
+
+The pool is valued at the market's current mark, the same price trades open and close at. Anyone can refresh the
+mark from Pyth (`update_mark_from_pyth`) before acting.
 
 Collateral is **native SOL** (no SPL setup) for a fast, frictionless demo.
 
@@ -82,11 +118,11 @@ Collateral is **native SOL** (no SPL setup) for a fast, frictionless demo.
 
 | Piece | State |
 |---|---|
-| On-chain program (7 instructions) | ✅ `cargo test` **14 passing**: trade loop, +25% close, liquidation, skew fill, flat instant round trip (skew-adjusted exit), funding, prediction resolve from Pyth, creator can't fake the result (override rejected on predictions and retired after the first Pyth price), bad-oracle rejections, permissionless Pyth push, parser vs real devnet Pyth bytes, many prediction rounds per feed |
-| Client wiring, end-to-end | ✅ `bash e2e-local.sh` **4/4** on a local validator: perp loop; prediction vs a real Pyth account cloned from devnet (correctly waits); prediction vs a synthetic test fixture (resolves, settles); engine check: the numbers the UI shows (fill, funding, payout, liquidation) equal the chain's to the lamport |
-| Frontend (React) | ✅ builds clean; markets start at the latest Pyth price read from Pyth's on-chain accounts; perp + prediction rounds (countdown, resolve from Pyth, locked price, start a new round any time), live skew + funding strip, estimated fill and price impact before you trade, equity net of funding, honest price-source label, deep links (`?feed=SOL/USD&view=prediction`) |
+| On-chain program (9 instructions) | ✅ `cargo test` **21 passing**: trade loop, +25% close, liquidation, skew fill, flat instant round trip (skew-adjusted exit), funding, prediction resolve from Pyth, creator can't fake the result (override rejected on predictions and retired after the first Pyth price), bad-oracle rejections, permissionless Pyth push, parser vs real devnet Pyth bytes, many prediction rounds per feed; house pool: creator's seed as first shares, outside liquidity only on Pyth-priced markets, fair value with open PnL, the house earning a liquidated trader's collateral, the reserve, prediction rounds waiting for resolution, pool value steady across open and close |
+| Client wiring, end-to-end | ✅ `bash e2e-local.sh` **5/5** on a local validator: perp loop; prediction vs a real Pyth account cloned from devnet (correctly waits); prediction vs a synthetic test fixture (resolves, settles); engine check: the numbers the UI shows (fill, funding, payout, liquidation) equal the chain's to the lamport; house pool: pool value, shares, withdrawals and the reserve equal the chain's to the lamport |
+| Frontend (React) | ✅ builds clean; markets start at the latest Pyth price read from Pyth's on-chain accounts; perp + prediction rounds (countdown, resolve from Pyth, locked price, start a new round any time), live skew + funding strip, estimated fill and price impact before you trade, equity net of funding, honest price-source label, **BE THE HOUSE** panel (pool value, return since ignite, your share and PnL, add / withdraw), deep links (`?feed=SOL/USD&view=prediction`, `?rail=house`) |
 | Fresh Pyth prices on localnet | ⏳ needs a Pyth Hermes key (signed updates are key-gated). Without one, Pyth's sponsored accounts on devnet/mainnet update about hourly |
-| Devnet deployment | ✅ live: program [`GTaf7icvPHNzDMfd1gt8eN5p3fKERRwPaenfWKjGhaGP`](https://explorer.solana.com/address/GTaf7icvPHNzDMfd1gt8eN5p3fKERRwPaenfWKjGhaGP?cluster=devnet) (deployed from this repo's code; the upgrade to per-round prediction markets is pending) |
+| Devnet deployment | ✅ live: program [`GTaf7icvPHNzDMfd1gt8eN5p3fKERRwPaenfWKjGhaGP`](https://explorer.solana.com/address/GTaf7icvPHNzDMfd1gt8eN5p3fKERRwPaenfWKjGhaGP?cluster=devnet) (deployed from this repo's October code; the upgrade with per-round prediction markets and the house pool is pending) |
 
 **Proof on devnet: a prediction market decided by Pyth, not by a person** (JUP/USD, 1-minute expiry, Oct 22 2026):
 the market's creator tried to set the price → rejected on-chain (`CreatorPriceOnPrediction`); a resolve right at
@@ -105,7 +141,7 @@ settled the position at exactly that price.
 ```bash
 # 1. Program: build + test
 anchor build
-cargo test -p perpetua              # 14 passing
+cargo test -p perpetua              # 21 passing
 bash e2e-local.sh                   # optional: full client E2E on a local validator (needs internet)
 
 # 2. Deploy (devnet)
@@ -142,7 +178,9 @@ auto-funded burner wallet, so there's **no wallet popup and no faucet**. Just hi
    **ticks live** from on-chain state. Close right away and you get your collateral back: the premium returns on exit.
 3. Close a winner → **payout on-chain**, straight to the wallet.
 4. Price drops → margin breaches → **anyone** can liquidate it (and earn the bounty).
-5. Switch to **PREDICTION**, start a 1-minute round, and let **Pyth** decide it after expiry. Positions settle at the
+5. **BE THE HOUSE**: the pool that took the other side kept the liquidated collateral. Its value and your share's
+   PnL update live, and **withdraw** sends your part back to your wallet.
+6. Switch to **PREDICTION**, start a 1-minute round, and let **Pyth** decide it after expiry. Positions settle at the
    locked price, and the feed is ready for the next round.
 
 ---
@@ -162,3 +200,5 @@ needs. On a slower or pricier chain, the core experience simply doesn't land.
 - Pin resolution to the first Pyth update after expiry (`prev_publish_time < expiry <= publish_time`),
   so exactly one price can settle a market instead of any verified price in the 2h window
 - Free-form event markets (the full "market on anything" vision)
+- Pool shares as an SPL token, so a stake in a market's house is transferable and composable
+- Trading fees to the house, on top of traders' losses and funding

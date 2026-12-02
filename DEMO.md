@@ -20,7 +20,7 @@ Urutan klik udah dikunci, narasi udah ditulis kata-per-kata, ada rencana cadanga
 - [ ] Zoom browser 110-125% biar angka kebaca di video. Tutup tab/notif lain.
 - [ ] **Pasar fresh:** satu feed = satu pasar. Mau ulang dari nol → restart `bash demo-local.sh` (ledger di-reset),
       atau pakai feed lain.
-- [ ] Sebelum take: `bash e2e-local.sh` → mesti **4/4 OK** (jalur + angka panggung masih kebukti jalan).
+- [ ] Sebelum take: `bash e2e-local.sh` → mesti **5/5 OK** (jalur + angka panggung masih kebukti jalan).
 
 ---
 
@@ -75,6 +75,23 @@ cd ~/perpetua/app && npm run dev          # terminal 2
 > × 0.81 (premium 5% balik pas keluar); crash ke entry × 0.75 → ekuitas < 0 → pasti kelikuidasi. Ganti leverage →
 > sesuaikan crash-nya.
 
+**Babak 3b · BANDAR: siapa aja bisa jadi bandar (fitur Des 2026, lokal, ~25 dtk)**
+Pakai feed lain yang masih kosong (mis. **ETH/USD · PERP**) biar angkanya bersih:
+1. **IGNITE MARKET** → kotak **HOUSE POOL** di tengah: **2.000 SOL**. Klik kotak itu (atau tab **BE THE HOUSE**):
+   *Your share 99.95%*. Setoran awal pembuat = saham pertama kolam (0.001 SOL dikunci permanen, makanya bukan 100%).
+2. **ADD LIQUIDITY** 1 SOL → pool **3.000 SOL**.
+3. Tab **TRADE** → **OPEN LONG** 0.5 · 5×. Balik ke **BE THE HOUSE**: pool tetep **3.000** (nilai kolam udah ngitung
+   posisi kebuka, buka posisi nggak ngubah nilainya), *Backing open positions* **2.500 SOL**, tombol
+   **WITHDRAW MAX · 0.500 SOL**: duit yang lagi nanggung posisi orang nggak bisa ditarik.
+4. **TRADE** → **crash -25%** → **LIQUIDATE (demo)** → **BE THE HOUSE**: pool **3.475 SOL**, **+15.83% since ignite**,
+   *Your PnL* **+0.474 SOL** (kolam nyimpen jaminan 0.5 dikurangi bounty 0.025).
+5. **WITHDRAW ALL · 3.474 SOL** → masuk wallet. Dulu modal kolam kekunci selamanya; sekarang bandar bisa keluar.
+6. (Opsional, momen aman) tab kedua `…/?rpc=http://127.0.0.1:8899&burner=2&rail=house` = dompet orang lain: tombol
+   **ADD LIQUIDITY** mati + tulisan merah *"Only the creator can add liquidity until this market runs on a Pyth
+   price"*. Pasar yang harganya masih bisa diketik pembuat nggak boleh nampung duit orang lain.
+
+> Angka babak 3b kebukti lewat klik beneran di Edge (2 Des 2026) + `app/e2e-lp.mjs` (angka UI == on-chain ke lamport).
+
 **Babak 4 · PREDIKSI: Pyth yang mutusin (DEVNET, butuh akun Pyth asli)**
 10. Pilih **SOL/USD** (atau BTC/ETH/XAU, **US500 nggak punya akun Pyth di devnet**). Kotak ANY PYTH FEED:
     **PREDICTION · 1M** → **IGNITE PREDICTION**. Harga awal = harga Pyth terakhir buat feed itu. Tiap ronde = pasar
@@ -99,7 +116,9 @@ cd ~/perpetua/app && npm run dev          # terminal 2
 | PnL setelah pump +25% dari entry | ≈ +156% → payout ≈ 1.28 SOL (- funding beberapa lamport) | e2e-engine A3 |
 | Liq price · crash | entry × 0.81 · entry × 0.75 | e2e-engine A4 |
 | Bounty likuidasi | 0.025 SOL | e2e-engine A4 |
-| Putusan prediksi | harga Pyth, bukan karangan pembuat pasar | litesvm `test_resolve_ignores_creator_mark` · e2e 2/4 + 3/4 |
+| Putusan prediksi | harga Pyth, bukan karangan pembuat pasar | litesvm `test_resolve_ignores_creator_mark` · e2e 2/5 + 3/5 |
+| Kolam abis likuidasi (babak 3b) | 3.475 SOL · +15.83% · PnL bandar +0.474 SOL | litesvm `test_lp_earns_when_trader_liquidated` · e2e 5/5 (`app/e2e-lp.mjs`) |
+| Cadangan pas posisi kebuka | 2.500 SOL kekunci · MAX 0.500 SOL | litesvm `test_lp_reserve_backs_open_positions` · e2e 5/5 |
 
 Contoh run 23 Okt 2026 (XAU dari clone Pyth devnet): P = $4,022.211 → entry $4,223.32 → ekuitas tepat abis buka
 0.5 SOL (PnL 0) → pump → harga keluar $5,543.11 → payout 1.281249974 SOL.
