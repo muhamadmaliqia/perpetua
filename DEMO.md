@@ -94,7 +94,9 @@ Pakai feed lain yang masih kosong (mis. **ETH/USD · PERP**) biar angkanya bersi
 
 **Babak 4 · PREDIKSI: Pyth yang mutusin (DEVNET, butuh akun Pyth asli)**
 10. Pilih **SOL/USD** (atau BTC/ETH/XAU, **US500 nggak punya akun Pyth di devnet**). Kotak ANY PYTH FEED:
-    **PREDICTION · 1M** → **IGNITE PREDICTION**. Harga awal = harga Pyth terakhir buat feed itu. Tiap ronde = pasar
+    **PREDICTION · 1M** → **IGNITE PREDICTION**. Harga awal = harga Pyth terakhir buat feed itu, **dibaca kontrak sendiri
+    dari akun Pyth** (fitur Des 2026: dulu angkanya dikirim app/pembuat; sekarang ketikan pembuat diabaikan, harga lebih
+    tua dari 2 jam ditolak). Ronde lahir ber-harga Pyth → bandar luar langsung boleh setor ke kolamnya. Tiap ronde = pasar
     sendiri: begitu ronde selesai, tombol jadi **NEW ROUND** (feed nggak pernah "abis"). Link langsung ke tampilan ini:
     `…/?feed=SOL/USD&view=prediction`.
 11. **OPEN LONG** (taruhan naik) atau SHORT. Panel **RESOLVES IN** ngitung mundur pakai jam on-chain.

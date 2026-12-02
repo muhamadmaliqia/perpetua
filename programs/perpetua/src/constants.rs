@@ -75,6 +75,11 @@ pub const MAX_PRICE_AGE_SECONDS: i64 = 120;
 #[constant]
 pub const MAX_CONF_BPS: u64 = 100;
 
+/// Harga awal pasar yang dibaca dari akun Pyth pas create_market maksimal segini tuanya (detik). 2 jam = akun
+/// sponsored di devnet/mainnet update kira-kira sejam sekali; harga lama banget nggak boleh jadi titik start ronde.
+#[constant]
+pub const MAX_START_PRICE_AGE_SECONDS: i64 = 7200;
+
 /// F2+F3: harga Pyth buat resolve harus TERBIT di rentang [expiry, expiry + jendela].
 /// 2 jam = cukup buat akun sponsored yang update-nya jarang (terukur ~1 jam, 14 Okt 2026).
 #[constant]

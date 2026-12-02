@@ -168,13 +168,14 @@ fn pyth_usd(dollars: i64) -> i64 {
     dollars * 100_000_000
 }
 
-// Perp default (kind=0, expiry=0), 6 test lama manggil ini, NOL berubah.
+// Perp default (kind=0, expiry=0, harga awal ketikan pembuat), 6 test lama manggil ini, NOL berubah.
 fn ix_create_market(program_id: Pubkey, user: &Pubkey, feed: Pubkey, market: Pubkey, vault: Pubkey, price: u64, liq: u64, skew_scale: u64) -> Instruction {
-    ix_create_market_kind(program_id, user, feed, market, vault, price, liq, skew_scale, perpetua::constants::MARKET_KIND_PERP, 0)
+    ix_create_market_kind(program_id, user, feed, market, vault, price, liq, skew_scale, perpetua::constants::MARKET_KIND_PERP, 0, None)
 }
 
-// Umum: perp (kind=0, expiry=0) ATAU prediction (kind=1, expiry>now). F3.
-fn ix_create_market_kind(program_id: Pubkey, user: &Pubkey, feed: Pubkey, market: Pubkey, vault: Pubkey, price: u64, liq: u64, skew_scale: u64, market_kind: u8, expiry_ts: i64) -> Instruction {
+// Umum: perp (kind=0, expiry=0) ATAU prediction (kind=1, expiry>now). F3. `price_update` = akun Pyth harga awal
+// (wajib buat prediksi; perp boleh None = harga ketikan pembuat).
+fn ix_create_market_kind(program_id: Pubkey, user: &Pubkey, feed: Pubkey, market: Pubkey, vault: Pubkey, price: u64, liq: u64, skew_scale: u64, market_kind: u8, expiry_ts: i64, price_update: Option<Pubkey>) -> Instruction {
     Instruction::new_with_bytes(
         program_id,
         &perpetua::instruction::CreateMarket {
@@ -191,10 +192,17 @@ fn ix_create_market_kind(program_id: Pubkey, user: &Pubkey, feed: Pubkey, market
             market,
             vault,
             lp_position: lp_pda(&program_id, &market, user),
+            price_update,
             system_program: system_program::ID,
         }
         .to_account_metas(None),
     )
+}
+
+/// Akun harga Pyth buat harga awal pasar, terbit di jam on-chain sekarang.
+fn put_start_price(svm: &mut LiteSVM, key: Pubkey, feed: &Pubkey, dollars: i64) {
+    let now = svm.get_sysvar::<Clock>().unix_timestamp;
+    put_pyth(svm, key, pyth_data(feed, pyth_usd(dollars), 1_000_000, -8, now, true), perpetua::constants::PYTH_RECEIVER_PROGRAM_ID);
 }
 
 // Akun bandar: ["lp", market, owner].
@@ -583,8 +591,9 @@ fn test_prediction_resolves_from_pyth() {
     let expiry = clock.unix_timestamp + 3600; // jatuh tempo 1 jam lagi
     let (market, vault, position) = market_pdas_exp(&program_id, &feed, &trader.pubkey(), expiry);
 
-    // IGNITE prediction market (kind=1, expiry 1 jam): harga $100, likuiditas 20 SOL, depth raksasa.
-    send(&mut svm, ix_create_market_kind(program_id, &trader.pubkey(), feed, market, vault, PRICE_100, 20 * SOL, SKEW_BIG, perpetua::constants::MARKET_KIND_PREDICTION, expiry), &trader);
+    // IGNITE prediction market (kind=1, expiry 1 jam): harga awal Pyth $100, likuiditas 20 SOL, depth raksasa.
+    put_start_price(&mut svm, pyth, &feed, 100);
+    send(&mut svm, ix_create_market_kind(program_id, &trader.pubkey(), feed, market, vault, PRICE_100, 20 * SOL, SKEW_BIG, perpetua::constants::MARKET_KIND_PREDICTION, expiry, Some(pyth)), &trader);
     let m = load_market(&svm, &market);
     assert_eq!(m.market_kind, perpetua::constants::MARKET_KIND_PREDICTION);
     assert_eq!(m.expiry_ts, expiry);
@@ -652,7 +661,8 @@ fn test_resolve_ignores_creator_mark() {
 
     let expiry = svm.get_sysvar::<Clock>().unix_timestamp + 3600;
     let (market, vault, position) = market_pdas_exp(&program_id, &feed, &creator.pubkey(), expiry);
-    send(&mut svm, ix_create_market_kind(program_id, &creator.pubkey(), feed, market, vault, PRICE_100, 20 * SOL, SKEW_BIG, perpetua::constants::MARKET_KIND_PREDICTION, expiry), &creator);
+    put_start_price(&mut svm, pyth, &feed, 100);
+    send(&mut svm, ix_create_market_kind(program_id, &creator.pubkey(), feed, market, vault, PRICE_100, 20 * SOL, SKEW_BIG, perpetua::constants::MARKET_KIND_PREDICTION, expiry, Some(pyth)), &creator);
     send(&mut svm, ix_open(program_id, &creator.pubkey(), market, vault, position, 2 * SOL, 5, true), &creator);
 
     // Pas expiry: pembuat pasar nyoba ngarang $180 -> DITOLAK. Pyth asli bilang $140.
@@ -697,7 +707,8 @@ fn test_resolve_rejects_bad_oracle() {
 
     let expiry = svm.get_sysvar::<Clock>().unix_timestamp + 3600;
     let (market, vault, _position) = market_pdas_exp(&program_id, &feed, &creator.pubkey(), expiry);
-    send(&mut svm, ix_create_market_kind(program_id, &creator.pubkey(), feed, market, vault, PRICE_100, 20 * SOL, SKEW_BIG, perpetua::constants::MARKET_KIND_PREDICTION, expiry), &creator);
+    put_start_price(&mut svm, pyth, &feed, 100);
+    send(&mut svm, ix_create_market_kind(program_id, &creator.pubkey(), feed, market, vault, PRICE_100, 20 * SOL, SKEW_BIG, perpetua::constants::MARKET_KIND_PREDICTION, expiry, Some(pyth)), &creator);
     set_clock(&mut svm, expiry + 10);
 
     let receiver = perpetua::constants::PYTH_RECEIVER_PROGRAM_ID;
@@ -752,8 +763,9 @@ fn test_prediction_rounds_per_feed() {
     let (m2, v2, p2) = market_pdas_exp(&program_id, &feed, &user.pubkey(), e2);
     assert!(mp != m1 && m1 != m2 && mp != m2, "tiap slot mestinya alamat beda");
     send(&mut svm, ix_create_market(program_id, &user.pubkey(), feed, mp, vp, PRICE_100, 2 * SOL, SKEW_BIG), &user);
-    send(&mut svm, ix_create_market_kind(program_id, &user.pubkey(), feed, m1, v1, PRICE_100, 5 * SOL, SKEW_BIG, kind, e1), &user);
-    send(&mut svm, ix_create_market_kind(program_id, &user.pubkey(), feed, m2, v2, PRICE_100, 5 * SOL, SKEW_BIG, kind, e2), &user);
+    put_start_price(&mut svm, pyth, &feed, 100);
+    send(&mut svm, ix_create_market_kind(program_id, &user.pubkey(), feed, m1, v1, PRICE_100, 5 * SOL, SKEW_BIG, kind, e1, Some(pyth)), &user);
+    send(&mut svm, ix_create_market_kind(program_id, &user.pubkey(), feed, m2, v2, PRICE_100, 5 * SOL, SKEW_BIG, kind, e2, Some(pyth)), &user);
     assert_eq!(load_market(&svm, &m1).expiry_ts, e1);
     assert_eq!(load_market(&svm, &m2).expiry_ts, e2);
     assert_eq!(load_market(&svm, &mp).expiry_ts, 0);
@@ -761,7 +773,7 @@ fn test_prediction_rounds_per_feed() {
     // Perp ber-expiry -> ditolak (expiry = seed alamat, perp harus 0).
     let other = Pubkey::new_unique();
     let (mx, vx, _) = market_pdas_exp(&program_id, &other, &user.pubkey(), e1);
-    expect_err(&mut svm, ix_create_market_kind(program_id, &user.pubkey(), other, mx, vx, PRICE_100, SOL, SKEW_BIG, perpetua::constants::MARKET_KIND_PERP, e1), &user, err_code(E::PerpHasNoExpiry), "perp ber-expiry");
+    expect_err(&mut svm, ix_create_market_kind(program_id, &user.pubkey(), other, mx, vx, PRICE_100, SOL, SKEW_BIG, perpetua::constants::MARKET_KIND_PERP, e1, None), &user, err_code(E::PerpHasNoExpiry), "perp ber-expiry");
 
     // Ronde 1: buka posisi, jatuh tempo, Pyth $120 -> resolve.
     send(&mut svm, ix_open(program_id, &user.pubkey(), m1, v1, p1, SOL, 2, true), &user);
@@ -1171,9 +1183,10 @@ fn test_lp_reserve_backs_open_positions() {
     assert_eq!(v1 - lamports(&svm, &vault), 5 * SOL - dead);
 }
 
-/// Prediksi: setoran tutup pas jatuh tempo (hasilnya udah kejadian di dunia nyata). Penarikan nunggu putusan Pyth
-/// (nggak boleh kabur sebelum kolam bayar pemenang); lewat jendela resolusi tanpa putusan, boleh lagi. Abis resolve,
-/// bandar bisa narik sementara pemenang belum nutup, dan pemenang tetep dibayar penuh.
+/// Prediksi: ronde mulai dari harga Pyth, jadi bandar luar boleh masuk dari awal. Setoran tutup pas jatuh tempo (hasilnya
+/// udah kejadian di dunia nyata). Penarikan nunggu putusan Pyth (nggak boleh kabur sebelum kolam bayar pemenang); lewat
+/// jendela resolusi tanpa putusan, boleh lagi. Abis resolve, bandar narik sementara pemenang belum nutup, dan pemenang tetep
+/// dibayar penuh. Bandar luar ikut nanggung rugi kolam sesuai sahamnya.
 #[test]
 fn test_lp_prediction_waits_for_resolution() {
     use perpetua::error::PerpetuaError as E;
@@ -1186,38 +1199,44 @@ fn test_lp_prediction_waits_for_resolution() {
     svm.airdrop(&outsider.pubkey(), 50 * SOL).unwrap();
     let kind = perpetua::constants::MARKET_KIND_PREDICTION;
     let window = perpetua::constants::RESOLVE_WINDOW_SECONDS;
-    let now = svm.get_sysvar::<Clock>().unix_timestamp;
-    let (e1, e2) = (now + 3600, now + 60);
+    let t: i64 = 1_790_000_000;
+    set_clock(&mut svm, t);
+    let (e1, e2) = (t + 3600, t + 60);
     let (m1, v1, p1) = market_pdas_exp(&program_id, &feed, &creator.pubkey(), e1);
     let (m2, v2, _) = market_pdas_exp(&program_id, &feed, &creator.pubkey(), e2);
     let dead = perpetua::constants::DEAD_SHARES;
 
-    send(&mut svm, ix_create_market_kind(program_id, &creator.pubkey(), feed, m1, v1, PRICE_100, 5 * SOL, SKEW_BIG, kind, e1), &creator);
-    send(&mut svm, ix_create_market_kind(program_id, &creator.pubkey(), feed, m2, v2, PRICE_100, SOL, SKEW_BIG, kind, e2), &creator);
-    // Harga awal ronde masih ketikan pembuat (belum dari Pyth) -> bandar luar ditolak, pembuat boleh.
-    expect_err(&mut svm, ix_deposit(program_id, &outsider.pubkey(), m1, v1, SOL), &outsider, err_code(E::CreatorPricedMarket), "bandar luar di ronde harga-pembuat");
-    send(&mut svm, ix_deposit(program_id, &creator.pubkey(), m1, v1, SOL), &creator);
+    put_start_price(&mut svm, pyth, &feed, 100);
+    send(&mut svm, ix_create_market_kind(program_id, &creator.pubkey(), feed, m1, v1, PRICE_100, 5 * SOL, SKEW_BIG, kind, e1, Some(pyth)), &creator);
+    send(&mut svm, ix_create_market_kind(program_id, &creator.pubkey(), feed, m2, v2, PRICE_100, SOL, SKEW_BIG, kind, e2, Some(pyth)), &creator);
+    // Ronde mulai dari harga Pyth -> bandar luar boleh masuk: 1 SOL di nilai kolam 5 SOL / 5e9 saham = 1e9 saham.
+    send(&mut svm, ix_deposit(program_id, &outsider.pubkey(), m1, v1, SOL), &outsider);
+    let lp_out = lp_pda(&program_id, &m1, &outsider.pubkey());
+    assert_eq!(load_lp(&svm, &lp_out).shares, SOL);
     send(&mut svm, ix_open(program_id, &creator.pubkey(), m1, v1, p1, SOL, 2, true), &creator);
 
     // Lewat jatuh tempo, belum diputus: setor ditolak, tarik nunggu putusan.
     set_clock(&mut svm, e1 + 10);
-    expect_err(&mut svm, ix_deposit(program_id, &creator.pubkey(), m1, v1, SOL), &creator, err_code(E::MarketExpired), "setor abis jatuh tempo");
-    expect_err(&mut svm, ix_withdraw(program_id, &creator.pubkey(), m1, v1, SOL), &creator, err_code(E::AwaitingResolution), "tarik sebelum putusan");
+    expect_err(&mut svm, ix_deposit(program_id, &outsider.pubkey(), m1, v1, SOL), &outsider, err_code(E::MarketExpired), "setor abis jatuh tempo");
+    expect_err(&mut svm, ix_withdraw(program_id, &outsider.pubkey(), m1, v1, SOL), &outsider, err_code(E::AwaitingResolution), "tarik sebelum putusan");
     // Ronde 2 (jatuh tempo e2) juga masih di jendela resolusi -> nunggu.
     expect_err(&mut svm, ix_withdraw(program_id, &creator.pubkey(), m2, v2, SOL / 2), &creator, err_code(E::AwaitingResolution), "ronde 2 masih di jendela");
 
     // Pyth $120 -> resolve. Setor abis resolve ditolak.
     put_pyth(&mut svm, pyth, pyth_data(&feed, pyth_usd(120), 1_000_000, -8, e1 + 5, true), perpetua::constants::PYTH_RECEIVER_PROGRAM_ID);
     send(&mut svm, ix_resolve(program_id, &creator.pubkey(), m1, pyth), &creator);
-    expect_err(&mut svm, ix_deposit(program_id, &creator.pubkey(), m1, v1, SOL), &creator, err_code(E::AlreadyResolved), "setor abis resolve");
+    expect_err(&mut svm, ix_deposit(program_id, &outsider.pubkey(), m1, v1, SOL), &outsider, err_code(E::AlreadyResolved), "setor abis resolve");
 
-    // Nilai kolam di harga putusan: vault 5 + 1 + jaminan 1 = 7, klaim pemenang 1 + 2 x 20% = 1.4 -> 5.6 SOL.
-    // Udah final, cadangan 0: bandar narik semua (6e9 - 1e6 saham) walau pemenang belum nutup.
+    // Nilai kolam di harga putusan: vault 5 + 1 + jaminan 1 = 7, klaim pemenang 1 + 2 x 20% = 1.4 -> 5.6 SOL buat 6e9
+    // saham. Udah final, cadangan 0: dua bandar narik semua walau pemenang belum nutup.
     assert_eq!(load_market(&svm, &m1).pool_reserve(), 0);
     assert_eq!(pool_value_at(&svm, &m1, &v1, None), 5_600_000_000);
     let v0 = lamports(&svm, &v1);
-    send(&mut svm, ix_withdraw(program_id, &creator.pubkey(), m1, v1, 6 * SOL - dead), &creator);
-    assert_eq!(v0 - lamports(&svm, &v1), 5_599_066_666);
+    send(&mut svm, ix_withdraw(program_id, &outsider.pubkey(), m1, v1, SOL), &outsider);
+    assert_eq!(v0 - lamports(&svm, &v1), 933_333_333, "bandar luar: 1/6 dari 5.6 SOL (ikut nanggung 0.4 SOL yang dibayar ke pemenang)");
+    let v1_mid = lamports(&svm, &v1);
+    send(&mut svm, ix_withdraw(program_id, &creator.pubkey(), m1, v1, 5 * SOL - dead), &creator);
+    assert_eq!(v1_mid - lamports(&svm, &v1), 4_665_733_333);
     // Pemenang nutup belakangan -> tetep dibayar penuh 1.4 SOL.
     let v2_before = lamports(&svm, &v1);
     send(&mut svm, ix_close(program_id, &creator.pubkey(), m1, v1, p1), &creator);
@@ -1253,4 +1272,52 @@ fn test_lp_value_steady_across_open_and_close() {
     assert!(before_close > (2 * SOL) as i128, "funding long mestinya masuk kolam");
     send(&mut svm, ix_close(program_id, &creator.pubkey(), market, vault, position), &creator);
     close_enough(pool_value_at(&svm, &market, &vault, None), before_close, "abis tutup");
+}
+
+/// Harga awal dibaca kontrak dari akun Pyth: prediksi WAJIB (tanpa akun ditolak), akun feed lain dan harga yang terbit
+/// lebih dari 2 jam lalu ditolak, angka ketikan pembuat diabaikan. Perp boleh juga: lahir ber-harga Pyth, override
+/// pembuat pensiun dari awal. Dua-duanya langsung terbuka buat bandar luar.
+#[test]
+fn test_markets_start_from_pyth() {
+    use perpetua::error::PerpetuaError as E;
+    let (mut svm, program_id) = setup();
+    let creator = Keypair::new();
+    let outsider = Keypair::new();
+    let feed = Pubkey::new_unique();
+    let other_feed = Pubkey::new_unique();
+    let pyth = Pubkey::new_unique();
+    svm.airdrop(&creator.pubkey(), 50 * SOL).unwrap();
+    svm.airdrop(&outsider.pubkey(), 50 * SOL).unwrap();
+    let receiver = perpetua::constants::PYTH_RECEIVER_PROGRAM_ID;
+    let max_age = perpetua::constants::MAX_START_PRICE_AGE_SECONDS;
+    let kind = perpetua::constants::MARKET_KIND_PREDICTION;
+    let t: i64 = 1_790_000_000;
+    set_clock(&mut svm, t);
+    let expiry = t + 600;
+    let (m, v, _) = market_pdas_exp(&program_id, &feed, &creator.pubkey(), expiry);
+    let create = |pu: Option<Pubkey>| ix_create_market_kind(program_id, &creator.pubkey(), feed, m, v, PRICE_100, 2 * SOL, SKEW_BIG, kind, expiry, pu);
+
+    // 1) Ronde prediksi tanpa akun Pyth (harga ketikan pembuat) -> ditolak.
+    expect_err(&mut svm, create(None), &creator, err_code(E::PredictionNeedsPyth), "prediksi tanpa Pyth");
+    // 2) Akun harga feed lain -> ditolak.
+    put_pyth(&mut svm, pyth, pyth_data(&other_feed, pyth_usd(150), 1_000_000, -8, t - 60, true), receiver);
+    expect_err(&mut svm, create(Some(pyth)), &creator, err_code(E::OracleFeedMismatch), "feed lain");
+    // 3) Harga terbit lebih dari 2 jam lalu -> ditolak.
+    put_pyth(&mut svm, pyth, pyth_data(&feed, pyth_usd(150), 1_000_000, -8, t - max_age - 1, true), receiver);
+    expect_err(&mut svm, create(Some(pyth)), &creator, err_code(E::StaleOracle), "harga awal basi");
+
+    // 4) Pyth $150 terbit semenit lalu, pembuat ngetik $100 -> mark $150 (ketikan diabaikan), cap waktu Pyth kecatat.
+    put_pyth(&mut svm, pyth, pyth_data(&feed, pyth_usd(150), 1_000_000, -8, t - 60, true), receiver);
+    send(&mut svm, create(Some(pyth)), &creator);
+    let mk = load_market(&svm, &m);
+    assert_eq!(mk.mark_price, 150_000_000, "harga awal mestinya dari Pyth, bukan ketikan pembuat");
+    assert_eq!(mk.last_oracle_ts, t - 60);
+    send(&mut svm, ix_deposit(program_id, &outsider.pubkey(), m, v, SOL), &outsider);
+
+    // 5) Perp dari akun Pyth: lahir ber-harga Pyth, override pembuat pensiun, bandar luar boleh masuk.
+    let (mp, vp, _) = market_pdas(&program_id, &feed, &creator.pubkey());
+    send(&mut svm, ix_create_market_kind(program_id, &creator.pubkey(), feed, mp, vp, PRICE_100, 2 * SOL, SKEW_BIG, perpetua::constants::MARKET_KIND_PERP, 0, Some(pyth)), &creator);
+    assert_eq!(load_market(&svm, &mp).mark_price, 150_000_000);
+    expect_err(&mut svm, ix_set_price(program_id, &creator.pubkey(), mp, PRICE_110), &creator, err_code(E::CreatorPriceRetired), "override di perp ber-harga Pyth");
+    send(&mut svm, ix_deposit(program_id, &outsider.pubkey(), mp, vp, SOL), &outsider);
 }

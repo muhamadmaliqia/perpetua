@@ -212,6 +212,14 @@
           }
         },
         {
+          "name": "price_update",
+          "docs": [
+            "discriminator PriceUpdateV2, verifikasi Full, feed_id == oracle_feed, conf) dan harganya jadi harga awal.",
+            "Wajib buat prediksi."
+          ],
+          "optional": true
+        },
+        {
           "name": "system_program",
           "address": "11111111111111111111111111111111"
         }
@@ -1089,6 +1097,11 @@
       "code": 6031,
       "name": "AwaitingResolution",
       "msg": "Prediction market expired: withdrawals wait for the Pyth resolution"
+    },
+    {
+      "code": 6032,
+      "name": "PredictionNeedsPyth",
+      "msg": "A prediction round starts from a Pyth price: pass the feed's Pyth price account"
     }
   ],
   "types": [
@@ -1471,6 +1484,15 @@
       ],
       "type": "i64",
       "value": "120"
+    },
+    {
+      "name": "MAX_START_PRICE_AGE_SECONDS",
+      "docs": [
+        "Harga awal pasar yang dibaca dari akun Pyth pas create_market maksimal segini tuanya (detik). 2 jam = akun",
+        "sponsored di devnet/mainnet update kira-kira sejam sekali; harga lama banget nggak boleh jadi titik start ronde."
+      ],
+      "type": "i64",
+      "value": "7200"
     },
     {
       "name": "MIN_INITIAL_LIQUIDITY",

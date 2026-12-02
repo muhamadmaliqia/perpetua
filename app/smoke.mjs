@@ -38,7 +38,7 @@ const SKEW_BIG = new BN(100_000_000).mul(new BN(LAMPORTS_PER_SOL))
 console.log('\n[1] create_market ($100, 0.5 SOL likuiditas, perp)...')
 await program.methods
   .createMarket(feed, new BN(100_000_000), new BN(0.5 * LAMPORTS_PER_SOL), SKEW_BIG, 0, new BN(0))
-  .accountsPartial({ authority: kp.publicKey, market, vault, systemProgram: SystemProgram.programId })
+  .accountsPartial({ authority: kp.publicKey, market, vault, priceUpdate: null, systemProgram: SystemProgram.programId })
   .rpc()
 let m = await program.account.market.fetch(market)
 console.log('    OK markPrice=', get(m, 'markPrice', 'mark_price').toString(), 'authority=', get(m, 'authority', 'authority').toBase58())

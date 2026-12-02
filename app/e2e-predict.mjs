@@ -1,6 +1,8 @@
 // E2E prediction market lawan validator lokal, pakai jalur client yang SAMA kayak frontend
-// (createMarket kind=1 + expiry on-chain, openPosition, resolveMarket + priceUpdate = akun Pyth feed).
-//   node e2e-predict.mjs <feedHex> <harga awal USD> <expect: awaiting|resolved> [harga resolusi USD]
+// (createMarket kind=1 + expiry on-chain + priceUpdate = akun Pyth harga awal, openPosition, resolveMarket + priceUpdate =
+// akun Pyth feed).
+//   node e2e-predict.mjs <feedHex> <akun Pyth harga awal | sponsored> <expect: awaiting|resolved> [harga resolusi USD]
+// Harga awal ronde DIBACA KONTRAK dari akun Pyth (angka ketikan pembuat diabaikan).
 // awaiting = akun Pyth ada tapi terbit SEBELUM expiry (mis. clone beku dari devnet) -> resolve DITOLAK.
 // resolved = akun Pyth terbit SETELAH expiry (fixture e2e) -> resolve LOLOS, close settle di harga itu.
 import { readFileSync } from 'fs'
@@ -9,7 +11,7 @@ import anchor from '@coral-xyz/anchor'
 const { AnchorProvider, Program, BN, Wallet } = anchor
 import { Connection, PublicKey, Keypair, SystemProgram, LAMPORTS_PER_SOL } from '@solana/web3.js'
 
-const [feedHex, startUsd, expect, resolveUsd] = process.argv.slice(2)
+const [feedHex, startArg, expect, resolveUsd] = process.argv.slice(2)
 const RPC = 'http://127.0.0.1:8899'
 const EXPIRY_IN = 12 // detik
 
@@ -44,16 +46,27 @@ const fail = (msg) => {
 
 const pyAcc = await conn.getAccountInfo(priceUpdate)
 console.log(`feed ${feedHex.slice(0, 8)}… | akun Pyth ${priceUpdate.toBase58()} ${pyAcc ? 'ADA (owner ' + pyAcc.owner.toBase58().slice(0, 8) + '…)' : 'TIDAK ADA'}`)
+// Akun harga awal: akun sponsored feed ini (clone), atau fixture terpisah (biar harga awal != harga resolusi).
+const startAccount = startArg === 'sponsored' ? priceUpdate : new PublicKey(startArg)
+const startData = (await conn.getAccountInfo(startAccount))?.data
+if (!startData) fail(`akun harga awal ${startAccount.toBase58()} nggak ada`)
+const startPyth6 = Math.round(Number(startData.readBigInt64LE(41 + 32)) * 10 ** (startData.readInt32LE(41 + 48) + 6))
 
 const expiry = (await chainNow()) + EXPIRY_IN
 const market = pda([Buffer.from('market'), feed.toBuffer(), i64(expiry)])
 const vault = pda([Buffer.from('vault'), market.toBuffer()])
 const position = pda([Buffer.from('position'), market.toBuffer(), kp.publicKey.toBuffer()])
-console.log(`[1] create_market PREDICTION @ $${startUsd}, expiry +${EXPIRY_IN}s (${expiry})`)
+console.log(`[1] create_market PREDICTION, harga awal dari akun Pyth ${startAccount.toBase58().slice(0, 8)}… ($${startPyth6 / 1e6}), expiry +${EXPIRY_IN}s (${expiry})`)
 await program.methods
-  .createMarket(feed, usd6(startUsd), new BN(2 * LAMPORTS_PER_SOL), SKEW_BIG, 1, new BN(expiry))
-  .accountsPartial({ authority: kp.publicKey, market, vault, systemProgram: SystemProgram.programId })
+  // initial_price $1 sengaja ngaco: kontrak mesti NGABAIKAN ketikan ini dan baca harga awal dari akun Pyth.
+  .createMarket(feed, usd6(1), new BN(2 * LAMPORTS_PER_SOL), SKEW_BIG, 1, new BN(expiry))
+  .accountsPartial({ authority: kp.publicKey, market, vault, priceUpdate: startAccount, systemProgram: SystemProgram.programId })
   .rpc()
+const m0 = await program.account.market.fetch(market)
+const start6 = Number(m0.markPrice.toString())
+if (start6 !== startPyth6) fail(`harga awal mestinya harga Pyth ${startPyth6}, dapet ${start6}`)
+if (Number(m0.lastOracleTs.toString()) === 0) fail('ronde mestinya lahir ber-harga Pyth (lastOracleTs > 0)')
+console.log(`    OK harga awal = harga Pyth $${start6 / 1e6} (ketikan $1 diabaikan) · lastOracleTs ${m0.lastOracleTs.toString()}`)
 
 console.log('[2] open_position LONG 5x, jaminan 0.5 SOL')
 await program.methods
@@ -66,7 +79,7 @@ console.log('    entry', entry / 1e6)
 console.log('[2b] pembuat pasar nyoba ngarang harga prediksi (set_mark_price) -> mesti DITOLAK')
 let overrideErr = null
 try {
-  await program.methods.setMarkPrice(usd6(Number(startUsd) * 2)).accountsPartial({ market, authority: kp.publicKey }).rpc()
+  await program.methods.setMarkPrice(new BN(start6 * 2)).accountsPartial({ market, authority: kp.publicKey }).rpc()
 } catch (e) {
   overrideErr = e?.message ?? String(e)
 }

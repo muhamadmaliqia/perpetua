@@ -2,16 +2,21 @@
 // solana-test-validator lewat `--account`. Tujuannya cuma ngetes kabel client -> kontrak buat jalur
 // resolve SUKSES di validator beneran (data Pyth asli yang seger butuh kunci Hermes). Jangan dipakai
 // buat demo/video. Layout sama dgn programs/perpetua/src/pyth.rs.
-//   node e2e-pyth-fixture.mjs <feedHex> <harga USD> <detik dari sekarang> <file keluaran>
+//   node e2e-pyth-fixture.mjs <feedHex> <harga USD> <detik dari sekarang> <file keluaran> [random]
+// Default alamatnya = akun sponsored feed itu. `random` = alamat acak (akun harga kedua buat feed yang sama, mis. harga
+// awal ronde yang beda dari harga resolusinya).
 import { writeFileSync } from 'fs'
 import { createHash } from 'crypto'
-import { PublicKey } from '@solana/web3.js'
+import { Keypair, PublicKey } from '@solana/web3.js'
 
-const [feedHex, usd, inSec, out] = process.argv.slice(2)
+const [feedHex, usd, inSec, out, where] = process.argv.slice(2)
 const PUSH_ORACLE = new PublicKey('pythWSnswVUd12oZpeFP8e9CVaEqJg25g1Vtc2biRsT')
 const RECEIVER = 'rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ'
 const shard = Buffer.alloc(2)
-const address = PublicKey.findProgramAddressSync([shard, Buffer.from(feedHex, 'hex')], PUSH_ORACLE)[0]
+const address =
+  where === 'random'
+    ? Keypair.generate().publicKey
+    : PublicKey.findProgramAddressSync([shard, Buffer.from(feedHex, 'hex')], PUSH_ORACLE)[0]
 
 const price = BigInt(Math.round(Number(usd) * 1e8)) // expo -8
 const publishTime = BigInt(Math.floor(Date.now() / 1000) + Number(inSec))

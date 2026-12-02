@@ -91,7 +91,7 @@ const logNum = (line, key) => BigInt(line.match(new RegExp(key + '=(-?\\d+)'))[1
 const create = (m, price6) =>
   program.methods
     .createMarket(m.feed, new BN(price6.toString()), new BN((2n * SOL).toString()), SKEW_SCALE, 0, new BN(0))
-    .accountsPartial({ authority: kp.publicKey, market: m.market, vault: m.vault, systemProgram: SystemProgram.programId })
+    .accountsPartial({ authority: kp.publicKey, market: m.market, vault: m.vault, priceUpdate: null, systemProgram: SystemProgram.programId })
     .rpc()
 const deposit = (m, signer, amount) =>
   programFor(signer).methods

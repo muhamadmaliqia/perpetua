@@ -364,8 +364,10 @@ export default function App() {
   const chainNow = tick / 1000 + chainOffset
   const expired = isPred && !!market && chainNow >= market.expiryTs
   const isPredView = igniteKind === MARKET_KIND_PREDICTION
-  // Perp: one market per feed. Prediction: a new round can start once the shown one has expired (or none yet).
-  const canIgnite = isPredView ? !market || market.resolved || expired : !market
+  // Perp: one market per feed. Prediction: a new round can start once the shown one has expired (or none yet), and only
+  // where the cluster has this feed's Pyth price account (the round starts from it).
+  const noPythForRound = isPredView && pythPrices[feed.symbol] === 'missing'
+  const canIgnite = isPredView ? (!market || market.resolved || expired) && !noPythForRound : !market
 
   // Localnet burner: auto top-up from the local validator (unlimited). Retries until the validator is up
   // and the burner is funded, so there is zero wallet/faucet friction.
@@ -433,6 +435,9 @@ export default function App() {
           authority: publicKey,
           market: mKey,
           vault: vaultPda(mKey),
+          // A prediction round starts from the Pyth price the contract reads itself (so outsiders can join its pool
+          // at once). A perp here keeps a creator-set start, so the demo pump/crash works until its first Pyth price.
+          priceUpdate: pred ? pythPriceAccount(feed.pythId) : null,
           systemProgram: SystemProgram.programId,
         })
         .rpc()
@@ -446,7 +451,15 @@ export default function App() {
       setKeeperOn(!pred)
       await refresh()
     } catch (e: any) {
-      say('Failed: ' + (e?.message ?? String(e)))
+      const m = e?.message ?? String(e)
+      say(
+        'Failed: ' +
+          (m.includes('StaleOracle')
+            ? `Pyth hasn't published ${feed.symbol} in the last 2 hours, so a round can't start from it yet.`
+            : m.includes('PredictionNeedsPyth') || m.includes('OracleInvalidAccount')
+            ? 'Prediction rounds start from a Pyth price, and this feed has no Pyth price account on this cluster.'
+            : m),
+      )
     }
     setBusy(false)
   }
@@ -808,12 +821,14 @@ export default function App() {
                 )}
                 <p>
                   {isPredView
-                    ? 'Same engine, with an expiry. Anyone can start a round; when it expires, anyone resolves it; the contract reads the Pyth price itself.'
+                    ? 'Same engine, with an expiry. Anyone can start a round; it starts and ends at Pyth prices the contract reads itself.'
                     : 'Permissionless. Pick a feed, ignite, trade in ten seconds.'}
                 </p>
                 <button className="btn ignite" disabled={busy || !canIgnite} onClick={createMarket}>
                   {isPredView
-                    ? canIgnite
+                    ? noPythForRound
+                      ? 'NO PYTH ACCOUNT HERE'
+                      : canIgnite
                       ? `${market ? 'NEW ROUND' : 'IGNITE PREDICTION'} · ${fmtDur(duration)}`
                       : 'ROUND LIVE'
                     : market

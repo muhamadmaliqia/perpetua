@@ -4,6 +4,7 @@ use anchor_lang::system_program;
 use crate::{
     constants::*,
     error::PerpetuaError,
+    pyth::{read_verified_price, to_6dec_checked},
     state::{LpPosition, Market, Vault},
 };
 
@@ -46,6 +47,10 @@ pub struct CreateMarket<'info> {
         bump
     )]
     pub lp_position: Account<'info, LpPosition>,
+    /// CHECK: opsional. Kalau dikasih, divalidasi manual di pyth::read_verified_price (owner Pyth Receiver,
+    /// discriminator PriceUpdateV2, verifikasi Full, feed_id == oracle_feed, conf) dan harganya jadi harga awal.
+    /// Wajib buat prediksi.
+    pub price_update: Option<UncheckedAccount<'info>>,
     pub system_program: Program<'info, System>,
 }
 
@@ -80,6 +85,28 @@ pub fn handle_create_market(
         0
     };
 
+    // Harga awal. Akun Pyth dikasih -> kontrak BACA SENDIRI harganya, pasar lahir ber-harga Pyth (last_oracle_ts > 0):
+    // override pembuat langsung pensiun dan bandar luar boleh masuk. Prediksi WAJIB lewat sini, karena harga awal ronde
+    // ikut nentuin siapa yang menang, jadi nggak boleh diketik pembuat. Tanpa akun Pyth (cuma perp) = harga ketikan
+    // pembuat (initial_price), pasar demo yang masih bisa digerakin pump/crash.
+    let (start_price, start_ts) = match &ctx.accounts.price_update {
+        Some(acc) => {
+            let p = read_verified_price(&acc.to_account_info(), &oracle_feed.to_bytes())?;
+            require!(
+                now.saturating_sub(p.publish_time) <= MAX_START_PRICE_AGE_SECONDS,
+                PerpetuaError::StaleOracle
+            );
+            (to_6dec_checked(&p)?, p.publish_time)
+        }
+        None => {
+            require!(
+                market_kind == MARKET_KIND_PERP,
+                PerpetuaError::PredictionNeedsPyth
+            );
+            (initial_price, 0)
+        }
+    };
+
     let vault_key = ctx.accounts.vault.key();
 
     let vault = &mut ctx.accounts.vault;
@@ -89,7 +116,7 @@ pub fn handle_create_market(
     let market = &mut ctx.accounts.market;
     market.authority = ctx.accounts.authority.key();
     market.oracle_feed = oracle_feed;
-    market.mark_price = initial_price;
+    market.mark_price = start_price;
     market.total_long = 0;
     market.total_short = 0;
     market.skew_scale = skew_scale;
@@ -100,7 +127,7 @@ pub fn handle_create_market(
     market.expiry_ts = expiry;
     market.resolved = false;
     market.resolution_price = 0;
-    market.last_oracle_ts = 0;
+    market.last_oracle_ts = start_ts;
     market.vault_bump = ctx.bumps.vault;
     market.bump = ctx.bumps.market;
     // Kolam lahir dengan harga 1 lamport per saham. DEAD_SHARES dari setoran awal dikunci permanen.
@@ -130,9 +157,10 @@ pub fn handle_create_market(
     system_program::transfer(cpi_ctx, initial_liquidity)?;
 
     msg!(
-        "Market ignited: vault={} price={} liq={} kind={} expiry={}",
+        "Market ignited: vault={} price={} pyth_publish_time={} liq={} kind={} expiry={}",
         vault_key,
-        initial_price,
+        start_price,
+        start_ts,
         initial_liquidity,
         market_kind,
         expiry

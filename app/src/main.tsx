@@ -2,7 +2,7 @@ import React, { useMemo } from 'react'
 import ReactDOM from 'react-dom/client'
 import { ConnectionProvider, WalletProvider } from '@solana/wallet-adapter-react'
 import { WalletModalProvider } from '@solana/wallet-adapter-react-ui'
-import { PhantomWalletAdapter } from '@solana/wallet-adapter-wallets'
+import { PhantomWalletAdapter, SolflareWalletAdapter } from '@solana/wallet-adapter-wallets'
 import '@solana/wallet-adapter-react-ui/styles.css'
 import '@fontsource/geist-sans/400.css'
 import '@fontsource/geist-sans/500.css'
@@ -19,7 +19,9 @@ const ENDPOINT =
   new URLSearchParams(window.location.search).get('rpc') || 'https://api.devnet.solana.com'
 
 function Root() {
-  const wallets = useMemo(() => [new PhantomWalletAdapter()], [])
+  // Phantom + Solflare listed explicitly (shown even when not installed, with an install link); other Wallet Standard
+  // wallets still appear on their own.
+  const wallets = useMemo(() => [new PhantomWalletAdapter(), new SolflareWalletAdapter()], [])
   return (
     <ConnectionProvider endpoint={ENDPOINT}>
       <WalletProvider wallets={wallets} autoConnect>

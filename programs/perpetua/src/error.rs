@@ -66,4 +66,6 @@ pub enum PerpetuaError {
     CreatorPricedMarket,
     #[msg("Prediction market expired: withdrawals wait for the Pyth resolution")]
     AwaitingResolution,
+    #[msg("A prediction round starts from a Pyth price: pass the feed's Pyth price account")]
+    PredictionNeedsPyth,
 }
