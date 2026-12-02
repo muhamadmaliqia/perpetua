@@ -8,6 +8,8 @@
 #      (2 & 3 juga: pembuat pasar nyoba set harga prediksi -> DITOLAK CreatorPriceOnPrediction)
 #   4) e2e-engine.mjs       angka UI (src/engine.ts) == angka on-chain ke lamport: fill premium, funding,
 #                           payout close, equity + bounty likuidasi, batas harga likuidasi (babak panggung DEMO.md)
+#   5) e2e-lp.mjs           kolam bandar: setor/tarik di nilai kolam yang adil, cadangan, bandar luar cuma di pasar
+#                           ber-harga Pyth (pakai fixture ETH sintetis), angka UI == on-chain ke lamport
 # Butuh internet (clone akun dari devnet). Validator dimatiin otomatis di akhir.
 # Jalanin:  bash e2e-local.sh
 set -euo pipefail
@@ -36,14 +38,16 @@ solana airdrop 100 --url "$RPC" >/dev/null
 anchor deploy --provider.cluster localnet
 
 cd app
-echo ""; echo "━━ 1/4 PERP (smoke.mjs)"
+echo ""; echo "━━ 1/5 PERP (smoke.mjs)"
 node smoke.mjs
-echo ""; echo "━━ 2/4 PREDICTION · akun Pyth ASLI (clone) -> mesti nunggu"
+echo ""; echo "━━ 2/5 PREDICTION · akun Pyth ASLI (clone) -> mesti nunggu"
 node e2e-predict.mjs "$BTC" 95000 awaiting
-echo ""; echo "━━ 3/4 PREDICTION · akun Pyth SINTETIS terbit setelah expiry -> mesti resolved"
+echo ""; echo "━━ 3/5 PREDICTION · akun Pyth SINTETIS terbit setelah expiry -> mesti resolved"
 node e2e-predict.mjs "$ETH" 3400 resolved 3500
-echo ""; echo "━━ 4/4 ENGINE · angka UI == angka on-chain (fill, funding, payout, likuidasi)"
+echo ""; echo "━━ 4/5 ENGINE · angka UI == angka on-chain (fill, funding, payout, likuidasi)"
 node e2e-engine.mjs
+echo ""; echo "━━ 5/5 KOLAM BANDAR · setor/tarik di nilai kolam yang adil, cadangan, bandar luar"
+node e2e-lp.mjs "$ETH_PYTH"
 
 echo ""
-echo "✅ E2E LOKAL: 4/4 OK"
+echo "✅ E2E LOKAL: 5/5 OK"

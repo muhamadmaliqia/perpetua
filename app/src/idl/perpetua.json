@@ -186,6 +186,32 @@
           }
         },
         {
+          "name": "lp_position",
+          "docs": [
+            "Pembuat pasar = bandar pertama: setoran awalnya jadi saham kolam, bisa ditarik lagi."
+          ],
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  108,
+                  112
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "authority"
+              }
+            ]
+          }
+        },
+        {
           "name": "system_program",
           "address": "11111111111111111111111111111111"
         }
@@ -214,6 +240,114 @@
         {
           "name": "expiry_ts",
           "type": "i64"
+        }
+      ]
+    },
+    {
+      "name": "deposit_liquidity",
+      "docs": [
+        "Jadi bandar: setor SOL ke kolam lawan-dagang, dapet saham di nilai kolam yang adil",
+        "(untung/rugi posisi yang masih kebuka udah keitung)."
+      ],
+      "discriminator": [
+        245,
+        99,
+        59,
+        25,
+        151,
+        71,
+        233,
+        249
+      ],
+      "accounts": [
+        {
+          "name": "provider",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.oracle_feed",
+                "account": "Market"
+              },
+              {
+                "kind": "account",
+                "path": "market.expiry_ts",
+                "account": "Market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "lp_position",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  108,
+                  112
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "provider"
+              }
+            ]
+          }
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
         }
       ]
     },
@@ -636,9 +770,125 @@
         }
       ],
       "args": []
+    },
+    {
+      "name": "withdraw_liquidity",
+      "docs": [
+        "Bandar tarik bagiannya: tukar saham jadi SOL, kolam tetep nyisain cadangan buat posisi kebuka."
+      ],
+      "discriminator": [
+        149,
+        158,
+        33,
+        185,
+        47,
+        243,
+        253,
+        31
+      ],
+      "accounts": [
+        {
+          "name": "provider",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.oracle_feed",
+                "account": "Market"
+              },
+              {
+                "kind": "account",
+                "path": "market.expiry_ts",
+                "account": "Market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "lp_position",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  108,
+                  112
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "provider"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "shares",
+          "type": "u64"
+        }
+      ]
     }
   ],
   "accounts": [
+    {
+      "name": "LpPosition",
+      "discriminator": [
+        105,
+        241,
+        37,
+        200,
+        224,
+        2,
+        252,
+        90
+      ]
+    },
     {
       "name": "Market",
       "discriminator": [
@@ -799,9 +1049,91 @@
       "code": 6023,
       "name": "PerpHasNoExpiry",
       "msg": "Perp markets have no expiry (expiry_ts must be 0)"
+    },
+    {
+      "code": 6024,
+      "name": "LiquidityTooSmall",
+      "msg": "Initial liquidity is below the minimum (0.01 SOL)"
+    },
+    {
+      "code": 6025,
+      "name": "ZeroAmount",
+      "msg": "Amount must be greater than zero"
+    },
+    {
+      "code": 6026,
+      "name": "PoolInsolvent",
+      "msg": "Pool value is zero or negative, liquidity actions are paused"
+    },
+    {
+      "code": 6027,
+      "name": "ZeroShares",
+      "msg": "Amount is too small to be worth one pool share"
+    },
+    {
+      "code": 6028,
+      "name": "InsufficientShares",
+      "msg": "Not enough pool shares"
+    },
+    {
+      "code": 6029,
+      "name": "LiquidityLocked",
+      "msg": "Withdrawal would leave less than the reserve backing open positions"
+    },
+    {
+      "code": 6030,
+      "name": "CreatorPricedMarket",
+      "msg": "Only the creator can add liquidity until the market runs on a Pyth price"
+    },
+    {
+      "code": 6031,
+      "name": "AwaitingResolution",
+      "msg": "Prediction market expired: withdrawals wait for the Pyth resolution"
     }
   ],
   "types": [
+    {
+      "name": "LpPosition",
+      "docs": [
+        "Bagian satu bandar (penyedia likuiditas) di kolam satu pasar. Satu akun per (pasar, pemilik).",
+        "Pembuat pasar dapet akun ini otomatis pas create_market (setoran awalnya jadi saham)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "shares",
+            "docs": [
+              "Saham kolam yang dipegang. Nilainya = shares * pool_value / total_shares."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "deposited",
+            "docs": [
+              "Total lamports yang pernah disetor & ditarik, buat nampilin untung/rugi bandar di layar."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "withdrawn",
+            "type": "u64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
     {
       "name": "Market",
       "docs": [
@@ -921,6 +1253,48 @@
           {
             "name": "bump",
             "type": "u8"
+          },
+          {
+            "name": "total_shares",
+            "docs": [
+              "Kolam bandar: total saham kolam yang beredar, termasuk DEAD_SHARES yang dikunci permanen pas",
+              "pasar dibuat (biar harga saham nggak bisa dimainin). Saham = klaim pro-rata atas nilai kolam."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "long_collateral",
+            "docs": [
+              "Jaminan trader yang lagi kekunci di vault, per sisi (lamports). Ini punya trader, bukan kolam."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "short_collateral",
+            "type": "u64"
+          },
+          {
+            "name": "long_units",
+            "docs": [
+              "Jumlah size * UNITS_SCALE / entry_price semua posisi per sisi. PnL gabungan satu sisi di harga p =",
+              "units * p / UNITS_SCALE - total notional, jadi nilai kolam kehitung tanpa muter semua posisi."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "short_units",
+            "type": "u128"
+          },
+          {
+            "name": "long_funding_basis",
+            "docs": [
+              "Jumlah size * entry_funding semua posisi per sisi, buat funding gabungan (cermin funding_owed)."
+            ],
+            "type": "i128"
+          },
+          {
+            "name": "short_funding_basis",
+            "type": "i128"
           }
         ]
       }
@@ -1011,12 +1385,29 @@
       "value": "10000"
     },
     {
+      "name": "DEAD_SHARES",
+      "docs": [
+        "Saham yang dikunci permanen dari setoran awal (0.001 SOL, nggak punya siapa-siapa). Total saham nggak",
+        "pernah balik ke 0, jadi harga per saham nggak bisa digelembungin buat nyolong setoran bandar berikutnya."
+      ],
+      "type": "u64",
+      "value": "1000000"
+    },
+    {
       "name": "LIQUIDATION_BOUNTY_BPS",
       "docs": [
         "Bounty buat liquidator, dari notional. 100 = 1%."
       ],
       "type": "u64",
       "value": "100"
+    },
+    {
+      "name": "LP_SEED",
+      "docs": [
+        "Akun bandar: PDA = [\"lp\", market, owner]."
+      ],
+      "type": "bytes",
+      "value": "[108, 112]"
     },
     {
       "name": "MAINTENANCE_MARGIN_BPS",
@@ -1080,6 +1471,14 @@
       ],
       "type": "i64",
       "value": "120"
+    },
+    {
+      "name": "MIN_INITIAL_LIQUIDITY",
+      "docs": [
+        "Setoran awal minimum pembuat pasar (0.01 SOL): kolam nggak pernah lahir kosong."
+      ],
+      "type": "u64",
+      "value": "10000000"
     },
     {
       "name": "POSITION_SEED",

@@ -213,7 +213,7 @@ button { font-family: var(--ui); }
 .statrow .v.down { color: var(--red); }
 
 /* engine strip: skew (vAMM depth) moves the fill, funding drifts with skew */
-.engine { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 34px; align-items: flex-end; padding: 22px 0; box-shadow: inset 0 -1px 0 var(--line); }
+.engine { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 34px; align-items: flex-end; padding: 22px 0; box-shadow: inset 0 -1px 0 var(--line); }
 .engine .k { font: 400 9px/1 var(--mono); letter-spacing: 0.2em; text-transform: uppercase; color: var(--fg-dim); }
 .engine .head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 .engine .head .s { font: 400 10px/1 var(--mono); color: var(--fg-dim); white-space: nowrap; }
@@ -225,6 +225,14 @@ button { font-family: var(--ui); }
 .engine .fundbox { text-align: right; }
 .engine .fundbox .v { font: 400 22px/1 var(--ui); margin-top: 13px; font-variant-numeric: tabular-nums; }
 .engine .fundbox .sub { font: 400 9.5px/1 var(--mono); color: var(--fg-dim); margin-top: 9px; }
+/* house pool: what the pool (every trader's counterparty) is worth, click = BE THE HOUSE */
+.engine .poolbox { appearance: none; background: transparent; border: 0; padding: 0; color: inherit; text-align: right; cursor: pointer; }
+.engine .poolbox .v { font: 400 22px/1 var(--ui); margin-top: 13px; font-variant-numeric: tabular-nums; }
+.engine .poolbox .v small { font: 400 11px/1 var(--mono); color: var(--fg-dim); margin-left: 6px; }
+.engine .poolbox .sub { font: 400 9.5px/1 var(--mono); color: var(--fg-dim); margin-top: 9px; }
+.engine .poolbox .sub.up { color: var(--green); }
+.engine .poolbox .sub.down { color: var(--red); }
+.engine .poolbox:hover .k { color: var(--fg); }
 
 /* position health + pnl */
 .posrow { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 34px; align-items: flex-end; padding-top: 26px; }
@@ -275,6 +283,12 @@ button { font-family: var(--ui); }
 .seg.kind button { padding: 10px 0; font-size: 10px; }
 .seg.kind button.active { color: var(--fg); background: rgba(153, 69, 255, 0.28); }
 .seg.kind button:disabled { cursor: default; }
+/* right rail: TRADE / BE THE HOUSE */
+.seg.tabs { margin-bottom: 22px; }
+.seg.tabs button { padding: 10px 0; font-size: 10px; }
+.seg.tabs button.active { color: var(--fg); background: rgba(153, 69, 255, 0.28); }
+.rail-note { font: 400 10px/1.6 var(--mono); color: var(--fg-dim); margin: 12px 0 0; }
+.rail-note.warn { color: var(--red); }
 
 .field-label { font: 400 9px/1 var(--mono); letter-spacing: 0.2em; color: var(--fg-dim); margin: 22px 0 10px; }
 .field { display: flex; align-items: center; justify-content: space-between; box-shadow: inset 0 -1px 0 var(--line-strong); padding-bottom: 9px; }
@@ -290,6 +304,7 @@ button { font-family: var(--ui); }
 .summary .k { font: 400 10.5px/1 var(--mono); color: var(--fg-dim); }
 .summary .v { font: 500 11.5px/1 var(--mono); font-variant-numeric: tabular-nums; }
 .summary .v.down { color: var(--red); }
+.summary .v.up { color: var(--green); }
 
 .spacer { flex: 1; min-height: 20px; }
 
@@ -363,7 +378,7 @@ button { font-family: var(--ui); }
   .posrow { grid-template-columns: 1fr; gap: 20px; }
   .pnl { text-align: left; }
   .engine { grid-template-columns: 1fr; gap: 20px; }
-  .engine .fundbox { text-align: left; }
+  .engine .fundbox, .engine .poolbox { text-align: left; }
   .connect h1 { font-size: 46px; }
 }
 @media (prefers-reduced-motion: reduce) {

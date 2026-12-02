@@ -70,6 +70,12 @@ export function positionPda(market: PublicKey, owner: PublicKey): PublicKey {
     PROGRAM_ID,
   )[0]
 }
+// Kolam bandar: bagian satu penyedia likuiditas di satu pasar = ["lp", market, owner].
+export function lpPda(market: PublicKey, owner: PublicKey): PublicKey {
+  return PublicKey.findProgramAddressSync([Buffer.from('lp'), market.toBuffer(), owner.toBuffer()], PROGRAM_ID)[0]
+}
+// Vault data = 8 discriminator + market 32 + bump 1 (state.rs Vault): rent-exempt minimum stays in the vault.
+export const VAULT_DATA_LEN = 41
 
 export function getProgram(connection: Connection, wallet: any): Program {
   const provider = new AnchorProvider(connection, wallet, { commitment: 'confirmed' })
@@ -83,8 +89,9 @@ export function pick(o: any, camel: string, snake: string): any {
 
 // Localnet-only burner wallet: auto-signs, no Phantom + no faucet needed. Persisted in localStorage
 // so the same address survives refreshes. NEVER used on devnet (there the real Phantom wallet is used).
-export function getBurnerKeypair(): Keypair {
-  const KEY = 'perpetua-localnet-burner-v1'
+// `slot` (?burner=2 in the URL) = a second local identity, e.g. a stranger joining the pool in another tab.
+export function getBurnerKeypair(slot = ''): Keypair {
+  const KEY = 'perpetua-localnet-burner-v1' + (slot ? '-' + slot : '')
   try {
     const saved = localStorage.getItem(KEY)
     if (saved) return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(saved)))

@@ -1,6 +1,6 @@
 // Perpetua engine math: a line-for-line mirror of the on-chain program (programs/perpetua/src:
 // open_position.rs fill · state.rs exit_price / accrue_funding / funding_owed / unrealized_pnl ·
-// liquidate_position.rs maintenance). BigInt division truncates toward zero exactly like Rust's i128, so the UI
+// liquidate_position.rs maintenance · state.rs side_claim / pool_value / pool_reserve for the liquidity pool). BigInt division truncates toward zero exactly like Rust's i128, so the UI
 // and the CLI e2e (app/e2e-engine.mjs) predict the on-chain numbers to the lamport. Pure: no imports, no I/O.
 // (The program uses saturating math; at these magnitudes it never saturates, so plain BigInt matches.)
 
@@ -107,3 +107,59 @@ export function liquidationPrice(m: EngineMarket, p: EnginePosition, owed: bigin
 
 /** funding_rate (FUNDING_SCALE per second) as percent per hour. */
 export const ratePctPerHour = (rate: bigint): number => (Number(rate) * 3600 * 100) / Number(FUNDING_SCALE)
+
+// ── Liquidity pool (state.rs side_claim / pool_value / pool_reserve, deposit_liquidity.rs, withdraw_liquidity.rs) ──
+
+export const UNITS_SCALE = 1_000_000_000_000n // Market.long_units / short_units = sum of size * UNITS_SCALE / entry
+
+export type EnginePool = EngineMarket & {
+  totalShares: bigint
+  longCollateral: bigint
+  shortCollateral: bigint
+  longUnits: bigint
+  shortUnits: bigint
+  longFundingBasis: bigint
+  shortFundingBasis: bigint
+  /** A resolved prediction market: final price, frozen funding, no exit premium. */
+  settled: boolean
+  resolutionPrice: bigint
+}
+
+/** Market::side_claim: what one side's traders take out if that whole side closes now (lamports, never below 0). */
+export function sideClaim(m: EnginePool, isLong: boolean): bigint {
+  const size = isLong ? m.totalLong : m.totalShort
+  if (size === 0n) return 0n
+  const collateral = isLong ? m.longCollateral : m.shortCollateral
+  const units = isLong ? m.longUnits : m.shortUnits
+  const basis = isLong ? m.longFundingBasis : m.shortFundingBasis
+  const mark = m.settled ? m.resolutionPrice : m.markPrice
+  const exit = m.settled ? mark : exitPrice(m, mark, { isLong, size, collateral: 0n, entryPrice: 0n, entryFunding: 0n })
+  const value = (units * exit) / UNITS_SCALE
+  const pnl = isLong ? value - size : size - value
+  const raw = (size * m.cumulativeFunding - basis) / FUNDING_SCALE
+  const claim = collateral + pnl - (isLong ? raw : -raw)
+  return claim > 0n ? claim : 0n
+}
+
+/** Market::pool_value (lamports, signed): vault balance minus rent minus both sides' claims. Pass the market with
+ *  funding accrued to now (accrueFunding), as deposit/withdraw do on chain before valuing the pool. */
+export const poolValue = (m: EnginePool, vaultLamports: bigint, rentMin: bigint): bigint =>
+  vaultLamports - rentMin - sideClaim(m, true) - sideClaim(m, false)
+
+/** Market::pool_reserve: the net long/short exposure the pool must keep while positions are open. */
+export const poolReserve = (m: EnginePool): bigint =>
+  m.settled ? 0n : m.totalLong > m.totalShort ? m.totalLong - m.totalShort : m.totalShort - m.totalLong
+
+/** deposit_liquidity: shares minted for `amount` lamports at pool value `nav` (rounded down, in the pool's favour). */
+export const sharesForDeposit = (m: EnginePool, amount: bigint, nav: bigint): bigint => (amount * m.totalShares) / nav
+
+/** withdraw_liquidity: lamports paid for `shares` at pool value `nav` (rounded down, in the pool's favour). */
+export const lamportsForShares = (m: EnginePool, shares: bigint, nav: bigint): bigint => (shares * nav) / m.totalShares
+
+/** Most shares `lpShares` can redeem right now without taking the pool below its reserve. */
+export function maxWithdrawShares(m: EnginePool, lpShares: bigint, nav: bigint): bigint {
+  const free = nav - poolReserve(m)
+  if (nav <= 0n || free <= 0n) return 0n
+  const s = (free * m.totalShares) / nav
+  return s < lpShares ? s : lpShares
+}

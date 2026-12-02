@@ -3,14 +3,16 @@ import { useConnection, useAnchorWallet, useWallet } from '@solana/wallet-adapte
 import { WalletMultiButton } from '@solana/wallet-adapter-react-ui'
 import { PublicKey, SystemProgram } from '@solana/web3.js'
 import {
-  BN, FEEDS, LAMPORTS, PRICE_ONE, SKEW_SCALE, MARKET_KIND_PERP, MARKET_KIND_PREDICTION,
-  feedPubkey, getProgram, marketPda, vaultPda, positionPda, pythPriceAccount, decodePythPrice,
+  BN, FEEDS, LAMPORTS, PRICE_ONE, SKEW_SCALE, MARKET_KIND_PERP, MARKET_KIND_PREDICTION, VAULT_DATA_LEN,
+  feedPubkey, getProgram, marketPda, vaultPda, positionPda, lpPda, pythPriceAccount, decodePythPrice,
   pick, getBurnerKeypair, makeBurnerWallet,
 } from './anchor'
-// Engine math mirrored from the program (fill, funding, liquidation), the same file the CLI e2e checks against.
+// Engine math mirrored from the program (fill, funding, liquidation, pool value), the same file the CLI e2e checks
+// against.
 import {
   accrueFunding, equityAfterFunding, exitPrice, fillPrice, fundingOwed, liquidationPrice, maintenance, ratePctPerHour,
-  skewPremium, type EngineMarket, type EnginePosition,
+  skewPremium, poolValue, poolReserve, sharesForDeposit, lamportsForShares, maxWithdrawShares,
+  type EngineMarket, type EnginePosition, type EnginePool,
 } from './engine'
 
 const fmtUsd = (p6: number) =>
@@ -56,15 +58,23 @@ const signed = (x: number, dp: number) => {
 }
 const DURATIONS = [60, 300, 3600]
 const MAX_LEVERAGE = 20 // constants.rs
+const RESOLVE_WINDOW = 7200 // constants.rs RESOLVE_WINDOW_SECONDS
+const BURNER_SLOT = PARAMS.get('burner') ?? '' // localnet: ?burner=2 = a second wallet in another tab
+const START_RAIL = PARAMS.get('rail') === 'house' ? 'house' : 'trade'
 const big = (v: any): bigint => BigInt(v.toString())
 
+// Liquidity pool fields of the market account + the vault balance they are valued against.
+type PoolFields = Omit<EnginePool, keyof EngineMarket | 'settled' | 'resolutionPrice'> & { vaultLamports: bigint }
 // `key` / `market` = the account address the data was fetched for, so a view switch never shows stale data.
 type MarketState = {
   key: string; authority: string; markPrice: number; totalLong: number; totalShort: number
   kind: number; expiryTs: number; resolved: boolean; resolutionPrice: number; lastOracleTs: number
   eng: EngineMarket
+  pool: PoolFields
 } | null
 type PositionState = { market: string; isLong: boolean; size: number; collateral: number; entryPrice: number; eng: EnginePosition } | null
+// This wallet's pool shares in the shown market (zeros when it never joined).
+type LpState = { market: string; shares: bigint; deposited: bigint; withdrawn: bigint } | null
 // akun harga Pyth sponsored buat feed ini di cluster sekarang: harga + publish_time, atau 'missing'
 type PythAcct = { price6: number; publishTime: number } | 'missing' | null
 // satu ronde prediksi (pasar ber-expiry) buat feed ini; slot = (feed, expiry)
@@ -83,12 +93,24 @@ const explainResolve = (e: any, pythAcct: PythAcct, now: number) => {
   return m
 }
 
+// Pool errors -> plain sentences (the contract decides, this only explains).
+const explainLp = (e: any) => {
+  const m = e?.message ?? String(e)
+  if (m.includes('LiquidityLocked')) return 'Part of the pool backs open positions. Withdraw less, or wait until they close.'
+  if (m.includes('CreatorPricedMarket')) return 'Only the creator can add liquidity until this market runs on a Pyth price.'
+  if (m.includes('AwaitingResolution')) return 'This round has expired. Withdrawals wait for the Pyth resolution.'
+  if (m.includes('ZeroShares')) return 'Amount too small to be worth one pool share.'
+  if (m.includes('PoolInsolvent')) return 'The pool owes traders more than it holds right now.'
+  if (m.includes('MarketExpired') || m.includes('AlreadyResolved')) return 'This round is closed to new liquidity.'
+  return m
+}
+
 export default function App() {
   const { connection } = useConnection()
   const phantomWallet = useAnchorWallet()
   const { publicKey: phantomPk } = useWallet()
   // Localnet: use an auto-signing burner (no Phantom, no faucet). Devnet: the real Phantom wallet.
-  const burner = useMemo(() => (isLocal ? getBurnerKeypair() : null), [])
+  const burner = useMemo(() => (isLocal ? getBurnerKeypair(BURNER_SLOT) : null), [])
   const burnerWallet = useMemo(() => (burner ? makeBurnerWallet(burner) : null), [burner])
   const wallet = isLocal ? burnerWallet : phantomWallet
   const publicKey = isLocal ? burner?.publicKey ?? null : phantomPk
@@ -108,6 +130,12 @@ export default function App() {
   const [collateral, setCollateral] = useState('0.5')
   const [leverage, setLeverage] = useState('5')
   const [isLong, setIsLong] = useState(true)
+
+  // Right rail: TRADE (order / position) or BE THE HOUSE (add / withdraw pool liquidity).
+  const [rail, setRail] = useState<'trade' | 'house'>(START_RAIL)
+  const [lpAmount, setLpAmount] = useState('1')
+  const [lpRaw, setLp] = useState<LpState>(null)
+  const [rentMin, setRentMin] = useState<bigint | null>(null)
 
   // View: PERP (the feed's one perp, slot expiry 0) or PREDICTION (the feed's rounds, one slot per expiry).
   const [igniteKind, setIgniteKind] = useState(START_KIND)
@@ -134,8 +162,10 @@ export default function App() {
   const marketKey = useMemo(() => (activeKeyStr ? new PublicKey(activeKeyStr) : null), [activeKeyStr])
   const market = marketRaw && marketRaw.key === activeKeyStr ? marketRaw : null
   const position = positionRaw && positionRaw.market === activeKeyStr ? positionRaw : null
+  const lp = lpRaw && lpRaw.market === activeKeyStr ? lpRaw : null
   const vaultKey = useMemo(() => (marketKey ? vaultPda(marketKey) : null), [marketKey])
   const positionKey = useMemo(() => (marketKey && publicKey ? positionPda(marketKey, publicKey) : null), [marketKey, publicKey])
+  const lpKey = useMemo(() => (marketKey && publicKey ? lpPda(marketKey, publicKey) : null), [marketKey, publicKey])
 
   // Latest Pyth price per feed: starting price at ignite + display. Feeds with no account on this cluster use the
   // reference price. (Only display, every on-chain decision reads Pyth itself.)
@@ -158,6 +188,7 @@ export default function App() {
     }
     try {
       const m: any = await (program.account as any).market.fetchNullable(marketKey)
+      const vaultLamports = m ? BigInt(await connection.getBalance(vaultPda(marketKey))) : 0n
       setMarket(
         m
           ? {
@@ -180,9 +211,28 @@ export default function App() {
                 fundingRate: big(pick(m, 'fundingRate', 'funding_rate')),
                 lastFundingTs: big(pick(m, 'lastFundingTs', 'last_funding_ts')),
               },
+              pool: {
+                totalShares: big(pick(m, 'totalShares', 'total_shares')),
+                longCollateral: big(pick(m, 'longCollateral', 'long_collateral')),
+                shortCollateral: big(pick(m, 'shortCollateral', 'short_collateral')),
+                longUnits: big(pick(m, 'longUnits', 'long_units')),
+                shortUnits: big(pick(m, 'shortUnits', 'short_units')),
+                longFundingBasis: big(pick(m, 'longFundingBasis', 'long_funding_basis')),
+                shortFundingBasis: big(pick(m, 'shortFundingBasis', 'short_funding_basis')),
+                vaultLamports,
+              },
             }
           : null,
       )
+      if (lpKey) {
+        const l: any = await (program.account as any).lpPosition.fetchNullable(lpKey)
+        setLp({
+          market: marketKey.toBase58(),
+          shares: l ? big(pick(l, 'shares', 'shares')) : 0n,
+          deposited: l ? big(pick(l, 'deposited', 'deposited')) : 0n,
+          withdrawn: l ? big(pick(l, 'withdrawn', 'withdrawn')) : 0n,
+        })
+      }
       if (positionKey) {
         const p: any = await (program.account as any).position.fetchNullable(positionKey)
         setPosition(
@@ -207,7 +257,15 @@ export default function App() {
     } catch {
       /* next refresh retries */
     }
-  }, [program, marketKey, positionKey])
+  }, [program, connection, marketKey, positionKey, lpKey])
+
+  // The vault keeps its rent-exempt minimum; the pool is valued above it (Market::pool_value).
+  useEffect(() => {
+    connection
+      .getMinimumBalanceForRentExemption(VAULT_DATA_LEN)
+      .then((v) => setRentMin(BigInt(v)))
+      .catch(() => {})
+  }, [connection])
 
   // Pyth's sponsored price accounts on this cluster (devnet: XAU/SOL/BTC/ETH; localnet: cloned by demo-local.sh).
   // Hermes itself is API-key gated since the Aug 26 2026 Core upgrade, so no live keeper here: on a perp without a
@@ -568,6 +626,76 @@ export default function App() {
   const impactPct = market && estFill > 0 ? ((estFill - market.markPrice) / market.markPrice) * 100 : 0
   const feedShort = feed.pythId.slice(0, 4) + '…' + feed.pythId.slice(-4)
 
+  // House pool, valued exactly like deposit_liquidity / withdraw_liquidity do on-chain: vault minus rent minus what
+  // both sides of open positions could take out right now (their PnL and funding included).
+  const { vaultLamports, ...poolFields } = market?.pool ?? { vaultLamports: 0n }
+  const poolEng: EnginePool | null =
+    market && fund && rentMin != null
+      ? { ...market.eng, ...fund, ...(poolFields as Omit<PoolFields, 'vaultLamports'>), settled: frozen, resolutionPrice: BigInt(market.resolutionPrice) }
+      : null
+  const nav = poolEng && rentMin != null ? poolValue(poolEng, vaultLamports, rentMin) : 0n
+  const reserve = poolEng ? poolReserve(poolEng) : 0n
+  const totalShares = poolEng?.totalShares ?? 0n
+  const myShares = lp?.shares ?? 0n
+  const myValue = poolEng && nav > 0n ? lamportsForShares(poolEng, myShares, nav) : 0n
+  const myPnl = lp ? myValue + lp.withdrawn - lp.deposited : 0n
+  const sharePct = totalShares > 0n ? Number((myShares * 1_000_000n) / totalShares) / 10_000 : 0
+  // Every pool starts at 1 lamport per share, so the share price says how the house has done since ignite.
+  const poolReturnPct = totalShares > 0n ? (Number(nav) / Number(totalShares) - 1) * 100 : 0
+  let maxShares = poolEng && nav > 0n ? maxWithdrawShares(poolEng, myShares, nav) : 0n
+  // When the reserve is what limits it, leave 0.1% so funding ticking before the tx lands can't tip it over.
+  if (reserve > 0n && maxShares < myShares) maxShares = (maxShares * 999n) / 1000n
+  const maxOut = poolEng && nav > 0n ? lamportsForShares(poolEng, maxShares, nav) : 0n
+  const lpLam = BigInt(Math.max(0, Math.round((parseFloat(lpAmount) || 0) * LAMPORTS)))
+  const newShares = poolEng && nav > 0n && lpLam > 0n ? sharesForDeposit(poolEng, lpLam, nav) : 0n
+  const shareAfterPct = totalShares + newShares > 0n ? Number(((myShares + newShares) * 1_000_000n) / (totalShares + newShares)) / 10_000 : 0
+  // Outside liquidity only once the price comes from Pyth: until then the creator can still set a demo price.
+  const canJoin = !!market && (isAuthority || market.lastOracleTs > 0)
+  const depositNote = !market
+    ? 'Ignite a market first.'
+    : !canJoin
+    ? 'Only the creator can add liquidity until this market runs on a Pyth price: the creator can still set a demo price here.'
+    : isPred && (market.resolved || expired)
+    ? 'This round has expired: no new liquidity.'
+    : null
+  const withdrawWaits = !!market && isPred && expired && !market.resolved && chainNow <= market.expiryTs + RESOLVE_WINDOW
+
+  const addLiquidity = async () => {
+    if (!program || !publicKey || !marketKey || !vaultKey || !lpKey) return
+    setBusy(true)
+    say('Adding liquidity…')
+    try {
+      const s = await (program.methods as any)
+        .depositLiquidity(new BN(lpLam.toString()))
+        .accountsPartial({ provider: publicKey, market: marketKey, vault: vaultKey, lpPosition: lpKey, systemProgram: SystemProgram.programId })
+        .rpc()
+      setSig(s)
+      say(`Added ${fmtSol(Number(lpLam))} SOL to the house pool. You now earn what traders lose, and pay what they win.`)
+      await refresh()
+    } catch (e: any) {
+      say('Failed: ' + explainLp(e))
+    }
+    setBusy(false)
+  }
+
+  const withdrawLiquidity = async () => {
+    if (!program || !publicKey || !marketKey || !vaultKey || !lpKey || maxShares <= 0n) return
+    setBusy(true)
+    say('Withdrawing from the pool…')
+    try {
+      const s = await (program.methods as any)
+        .withdrawLiquidity(new BN(maxShares.toString()))
+        .accountsPartial({ provider: publicKey, market: marketKey, vault: vaultKey, lpPosition: lpKey })
+        .rpc()
+      setSig(s)
+      say(`Withdrew ${fmtSol(Number(maxOut))} SOL from the house pool to your wallet.`)
+      await refresh()
+    } catch (e: any) {
+      say('Failed: ' + explainLp(e))
+    }
+    setBusy(false)
+  }
+
   const priceHero = () => {
     const p6 = market ? mark : pyth
     if (p6 == null) return <>-</>
@@ -604,7 +732,7 @@ export default function App() {
                 borderRadius: 2,
               }}
             >
-              {publicKey ? publicKey.toString().slice(0, 4) + '…' + publicKey.toString().slice(-4) : '…'} · burner
+              {publicKey ? publicKey.toString().slice(0, 4) + '…' + publicKey.toString().slice(-4) : '…'} · burner{BURNER_SLOT ? ' ' + BURNER_SLOT : ''}
             </span>
           ) : (
             <WalletMultiButton />
@@ -778,7 +906,7 @@ export default function App() {
               {!market ? (
                 <div className="no-market">
                   {isPredView ? `No prediction round for ${feed.symbol} yet. Start one` : `No market for ${feed.symbol} yet. Ignite it`}{' '}
-                  from the left: permissionless, ~10 seconds, you seed 2 SOL of liquidity.
+                  from the left: permissionless, ~10 seconds. You seed 2 SOL and own the house pool's first shares.
                 </div>
               ) : (
                 <>
@@ -827,6 +955,11 @@ export default function App() {
                         {frozen ? 'frozen at expiry' : rateH > 0 ? 'longs pay shorts' : rateH < 0 ? 'shorts pay longs' : 'flat'}
                       </div>
                     </div>
+                    <button className="poolbox" onClick={() => setRail('house')} title="Be the house: add or withdraw liquidity">
+                      <div className="k">HOUSE POOL</div>
+                      <div className="v num">{fmtSol(Number(nav))}<small>SOL</small></div>
+                      <div className={'sub ' + tone(poolReturnPct, 2)}>{signed(poolReturnPct, 2)}% since ignite</div>
+                    </button>
                   </div>
 
                   {position && (
@@ -880,9 +1013,60 @@ export default function App() {
               )}
             </main>
 
-            {/* RIGHT: order / manage */}
+            {/* RIGHT: order / manage, or be the house */}
             <aside className="rail-r">
-              {!position ? (
+              <div className="seg tabs">
+                <button className={rail === 'trade' ? 'active' : ''} onClick={() => setRail('trade')}>TRADE</button>
+                <button className={rail === 'house' ? 'active' : ''} onClick={() => setRail('house')}>BE THE HOUSE</button>
+              </div>
+              {rail === 'house' ? (
+                <>
+                  <div className="rail-label">HOUSE POOL · {feed.symbol}</div>
+                  <p className="rail-note">
+                    The pool is every trader's counterparty. Add SOL and you own a share of it: you earn what traders lose
+                    and pay what they win. Shares are priced at the pool's fair value, open positions included.
+                  </p>
+                  <div className="summary">
+                    <div className="row"><span className="k">Pool value</span><span className="v num">{fmtSol(Number(nav))} SOL</span></div>
+                    <div className="row"><span className="k">Since ignite</span><span className={'v num ' + tone(poolReturnPct, 2)}>{signed(poolReturnPct, 2)}%</span></div>
+                    <div className="row"><span className="k">Backing open positions</span><span className="v num">{fmtSol(Number(reserve))} SOL</span></div>
+                    <div className="row"><span className="k">Your share</span><span className="v num">{sharePct.toFixed(2)}%</span></div>
+                    <div className="row"><span className="k">Your value</span><span className="v num">{fmtSol(Number(myValue))} SOL</span></div>
+                    <div className="row">
+                      <span className="k">Your PnL</span>
+                      <span className={'v num ' + tone(Number(myPnl) / LAMPORTS, 3)}>{signed(Number(myPnl) / LAMPORTS, 3)} SOL</span>
+                    </div>
+                  </div>
+
+                  <div className="field-label">ADD LIQUIDITY · SOL</div>
+                  <div className="field">
+                    <input className="num" value={lpAmount} onChange={(e) => setLpAmount(e.target.value)} />
+                    <span className="unit">SOL</span>
+                  </div>
+                  {depositNote ? (
+                    <p className="rail-note warn">{depositNote}</p>
+                  ) : (
+                    newShares > 0n && <p className="rail-note">Your share after: {shareAfterPct.toFixed(2)}% of the pool</p>
+                  )}
+
+                  <div className="spacer" />
+                  <button className="btn primary" disabled={busy || !!depositNote || lpLam <= 0n} onClick={addLiquidity}>
+                    ADD LIQUIDITY
+                  </button>
+                  <button className="btn out" disabled={busy || withdrawWaits || maxShares <= 0n} onClick={withdrawLiquidity}>
+                    {withdrawWaits
+                      ? 'WAITING FOR RESOLUTION'
+                      : myShares === 0n
+                      ? 'NO SHARES TO WITHDRAW'
+                      : maxShares > 0n && maxShares === myShares
+                      ? `WITHDRAW ALL · ${fmtSol(Number(maxOut))} SOL`
+                      : `WITHDRAW MAX · ${fmtSol(Number(maxOut))} SOL`}
+                  </button>
+                  {myShares > 0n && maxShares < myShares && !withdrawWaits && (
+                    <p className="rail-note">{fmtSol(Number(reserve))} SOL of the pool stays put while positions are open.</p>
+                  )}
+                </>
+              ) : !position ? (
                 <>
                   <div className="rail-label">ORDER</div>
                   <div className="seg">
